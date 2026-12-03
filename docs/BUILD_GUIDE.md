@@ -42,19 +42,27 @@ The script never flashes, erases or monitors the board.
 
 ## Flashing
 
-Easiest: the project page https://zergint.github.io/flasher/ installs a ready image from the
-browser (Chrome or Edge, USB). To flash your own build use the ESP-IDF tools, for example
+The build already makes the **full image** of the whole flash: `build\merged-binary.bin` (bootloader, partition
+table, boot data, application and the assets partition, in the 16 MB layout of `partitions/v2/16m_es3c.csv`). It is
+the same kind of file as the images of the project page. Connect the board by USB (hold BOOT while plugging it in
+if the port does not appear) and write it from address 0:
 
 ```powershell
-python -m esptool --chip esp32s3 -p COM5 write-flash 0x20000 build\xiaozhi.bin
+python -m esptool --chip esp32s3 -p COM5 write-flash 0x0 build\merged-binary.bin
 ```
 
-where `0x20000` is the first application slot (`ota_0`) in `partitions/v2/16m_es3c.csv`; the second slot
-`ota_1` is at `0x610000`. This writes only the application over a board that already has the bootloader, the
-partition table and the assets (a board installed once from the project page); write to the slot the board runs
-from (the other slot is used by the next update over the air). A board that was never installed needs the full
-image from the project page first. Check the partition table before writing: a wrong address damages the
-settings or the other slot.
+`python` is the one of PlatformIO (`%USERPROFILE%\.platformio\penv\Scripts\python.exe`), it has esptool; use your own
+COM port. This **replaces everything**, including the saved settings (Wi-Fi and so on): the board starts as new.
+
+To update only the application of a board that already runs this firmware, write `build\xiaozhi.bin` into the slot the
+board runs from: `ota_0` at `0x20000` or `ota_1` at `0x610000` (see `partitions/v2/16m_es3c.csv`); the other slot is
+used by the next update over the air. A wrong slot or address damages the settings or the other slot, so check the
+table first.
+
+The version of your build is in `firmware_version.json`. A board running a plain stable version (`x.y.z`) checks the project page for
+updates (`main/custom_ota_policy.cc`), so a newer published version may be offered over your own build.
+
+The browser installer at https://zergint.github.io/flasher/ does the same for the ready-made images.
 
 ## Changing the code
 
