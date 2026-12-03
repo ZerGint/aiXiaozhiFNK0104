@@ -1,0 +1,36 @@
+name: Bug report
+description: Something does not work on an ES3C40P or ES3C28P board
+body:
+  - type: dropdown
+    id: board
+    attributes:
+      label: Board
+      options: [ES3C40P (4.0"), ES3C28P (2.8")]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Firmware version
+      description: Settings > System
+      placeholder: "1.3.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: Interface language
+      options: [Russian, English]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Steps to reproduce help most.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log (optional)
+      description: Remove your Wi-Fi name and password, tokens and addresses first.
+      render: text
