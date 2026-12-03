@@ -1,0 +1,28 @@
+{
+    "type": "freenove-fnk0104b",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "es3c28p",
+            "sdkconfig_append": [
+                "CONFIG_LV_USE_CUSTOM_MALLOC=y",
+                "CONFIG_SR_WN_WN9_ALEXA=y",
+                "CONFIG_SR_WN_WN9_JARVIS_TTS=y",
+                "CONFIG_SR_WN_WN9_HEYWANDA_TTS=y",
+                "CONFIG_SR_WN_WN9_HIJASON_TTS2=y",
+                "CONFIG_SR_WN_WN9_HIANDY_TTS2=y",
+                "CONFIG_AUDIO_PROCESSOR_AGC=y",
+                "CONFIG_AUDIO_PROCESSOR_AGC_COMPRESSION_GAIN_DB=18",
+                "CONFIG_LV_FONT_MONTSERRAT_10=y",
+                "CONFIG_LV_FONT_MONTSERRAT_12=y",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m_es3c.csv\"",
+                "CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6",
+                "CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16",
+                "CONFIG_ESP_WIFI_RX_BA_WIN=6",
+                "CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y",
+                "CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y",
+                "CONFIG_FNK_AUDIUS_MUSIC=y"
+            ]
+        }
+    ]
+}

@@ -1,0 +1,72 @@
+# Build guide: ES3C40P (FNK0104S) and ES3C28P (FNK0104B)
+
+## What you need
+
+| Item | Version |
+|---|---|
+| Windows | 10 or 11, PowerShell 5.1 or 7 |
+| [PlatformIO](https://platformio.org/) | any recent; it installs the packages below under `%USERPROFILE%\.platformio` |
+| ESP-IDF | **6.1.0** (`packages\framework-espidf`) |
+| Xtensa GCC | **15.2.0** (`packages\toolchain-xtensa-esp-elf`) |
+| CMake, Ninja | the PlatformIO packages `tool-cmake`, `tool-ninja` |
+| Python | 3.11 of the PlatformIO environment (`penv`), with PyYAML |
+
+The published images are built with exactly this combination. The script refuses another
+ESP-IDF or compiler version instead of building something untested. If PlatformIO keeps its
+files elsewhere, pass `-PlatformIoHome`, `-IdfPath` or `-PythonExe`.
+
+If the packages are missing, create any ESP32-S3 project in PlatformIO with the `espidf`
+framework at version 6.1.0 once; it downloads them.
+
+## Build
+
+From the repository root:
+
+```powershell
+.\build_fnk.ps1                                          # ES3C40P, Russian interface
+.\build_fnk.ps1 -Board freenove-fnk0104s -Language en    # ES3C40P, English
+.\build_fnk.ps1 -Board freenove-fnk0104b                 # ES3C28P, Russian
+.\build_fnk.ps1 -Board freenove-fnk0104b -Language en    # ES3C28P, English
+```
+
+If script execution is blocked: `powershell -NoProfile -ExecutionPolicy Bypass -File .\build_fnk.ps1`.
+
+The script only sets variables of its own process, checks the tool versions and runs
+`scripts/build.py <board> --name <es3c40p|es3c28p> --language <ru-RU|en-US>`, which reads the
+build entry in `main/boards/<board>/config.json` (the extra `sdkconfig` options of the board),
+selects the language and runs `idf.py build`. The result is `build\xiaozhi.bin`; the first
+build downloads the components of the ESP-IDF component registry (several minutes).
+`dependencies.lock` is restored after the build.
+
+The script never flashes, erases or monitors the board.
+
+## Flashing
+
+Easiest: the project page https://zergint.github.io/flasher/ installs a ready image from the
+browser (Chrome or Edge, USB). To flash your own build use the ESP-IDF tools, for example
+
+```powershell
+python -m esptool --chip esp32s3 -p COM5 write-flash 0x20000 build\xiaozhi.bin
+```
+
+where `0x20000` is the first application slot (`ota_0`) in `partitions/v2/16m_es3c.csv`; the second slot
+`ota_1` is at `0x610000`. This writes only the application over a board that already has the bootloader, the
+partition table and the assets (a board installed once from the project page); write to the slot the board runs
+from (the other slot is used by the next update over the air). A board that was never installed needs the full
+image from the project page first. Check the partition table before writing: a wrong address damages the
+settings or the other slot.
+
+## Changing the code
+
+- **Interface texts**: `main/assets/locales/ru-RU/language.json` and `en-US/language.json`; keys are `UI_...`
+  (`scripts/check_ui_strings.py` checks that both files have the same keys).
+- **Board pins and options**: `main/boards/<board>/config.h`; board build options in `config.json`.
+- **Features**: Kconfig options in `main/Kconfig.projbuild` (for example `FNK_AUDIUS_MUSIC`).
+- **Fonts and icons**: `main/fonts/`, generators in `scripts/` (`make_nav_icons.py`, `make_saver_glyphs.py`).
+- **Tests**: `python -m unittest discover -s scripts/tests`.
+
+## The amplifier and the microphone
+
+Chosen on the device, in Settings > Sound, not at build time. The external I2S amplifier
+(MAX98357A) and microphone (INMP441) use the 4-pin IO connector; the wiring is described in
+`main/boards/freenove-fnk0104s/ReadMe.md` and on the project page.

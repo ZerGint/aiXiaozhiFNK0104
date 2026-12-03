@@ -1,0 +1,31 @@
+# build output and downloaded components
+build/
+managed_components/
+dependencies.lock
+sdkconfig
+sdkconfig.old
+dist/
+tmp/
+*.bin
+*.pyc
+.vscode/
+.cache/
+.clangd
+.DS_Store
+.env
+
+# generated at build time
+main/assets/lang_config.h
+main/mmap_generate_emoji.h
+mmap_generate_*.h
+
+# a copy of the weather settings with a key of your own (see weather_secrets.example.h)
+main/weather/weather_secrets.h
+
+# programs of the Music Bridge (built from the sources, see tools/music_bridge)
+tools/music_bridge/ffmpeg/
+tools/music_bridge/*.exe
+tools/music_bridge/providers/yue2/*.exe
+tools/music_bridge/data/generated/
+tools/music_bridge/data/library/
+tools/music_bridge/data/logs/
