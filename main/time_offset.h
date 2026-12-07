@@ -11,8 +11,8 @@
 // "display", key "time_offset_h".
 namespace TimeOffset {
 
-constexpr int kMinHours = -2;
-constexpr int kMaxHours = 2;
+constexpr int kMinHours = -12;
+constexpr int kMaxHours = 12;
 
 int GetHours();
 // Clamps to [kMinHours, kMaxHours], persists and returns the stored value.
