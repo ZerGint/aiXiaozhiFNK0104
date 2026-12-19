@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 ZerGint. Noncommercial use only: see LICENSING.md.
 #include "cover_art.h"
 
+#include "flac_file.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -64,12 +66,23 @@ size_t PictureDataOffset(const uint8_t* body, size_t size, bool v22) {
     return pos;
 }
 
-// Reads the first JPEG picture of the ID3v2 tag into `out` (PSRAM). The
+// Reads the first JPEG picture of the FLAC metadata or the ID3v2 tag into `out` (PSRAM). The
 // frames are skipped with fseek; only the picture is read.
 bool ReadJpegPicture(const std::string& path, std::unique_ptr<PsramBuffer>& out, size_t& out_size) {
     FILE* file = std::fopen(path.c_str(), "rb");
     if (file == nullptr) return false;
     bool found = false;
+    if (const uint32_t size = flac::FindJpeg(file); size > 0 && size <= kMaxPictureBytes) {
+        auto body = std::make_unique<PsramBuffer>(size);
+        if (body->data != nullptr && std::fread(body->data, 1, size, file) == size) {
+            out_size = size;
+            out = std::move(body);
+            found = true;
+        }
+        std::fclose(file);
+        return found;
+    }
+    std::fseek(file, 0, SEEK_SET);
     uint8_t header[10];
     if (std::fread(header, 1, sizeof(header), file) == sizeof(header) && std::memcmp(header, "ID3", 3) == 0 &&
         header[3] >= 2 && header[3] <= 4 && (header[5] & 0x80) == 0) {

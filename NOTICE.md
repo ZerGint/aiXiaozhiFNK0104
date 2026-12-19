@@ -16,6 +16,7 @@ components of the ESP-IDF component registry; their licences are in the download
 | [Material Symbols](https://fonts.google.com/icons), Copyright Google | Apache-2.0 |
 | [LodePNG](https://github.com/lvandeve/lodepng), Copyright Lode Vandevenne | zlib |
 | [Montserrat](https://github.com/JulietaUla/Montserrat) | SIL OFL 1.1 |
+| [Barlow](https://github.com/jpt/barlow), Copyright 2017 The Barlow Project Authors | SIL OFL 1.1 |
 | [Font Awesome Free](https://fontawesome.com) symbols | SIL OFL 1.1, CC BY 4.0 |
 | Noto Color Emoji pictures, Copyright Google | Apache-2.0 |
 | Root certificates from [Mozilla](https://curl.se/docs/caextract.html) | MPL-2.0 |

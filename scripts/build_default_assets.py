@@ -155,7 +155,34 @@ def copy_directory(src, dst):
         return False
 
 
-def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets_dir):
+def read_target_from_sdkconfig(sdkconfig_path):
+    """Read CONFIG_IDF_TARGET ("esp32s3"); None when it is not there"""
+    if not sdkconfig_path or not os.path.exists(sdkconfig_path):
+        return None
+    with io.open(sdkconfig_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("CONFIG_IDF_TARGET="):
+                return line.split("=", 1)[1].strip().strip('"')
+    return None
+
+
+def copy_wn10_model(src, dst, target):
+    """
+    Copy a WakeNet10 model: only the build for the target, under the names the
+    library expects (same rule as copy_wn10_model() in esp-sr movemodel.py)
+    """
+    pie_version = {"esp32s3": "p1", "esp32p4": "p2", "esp32s31": "p2"}.get(target, "p0")
+    os.makedirs(dst, exist_ok=True)
+    for name in ("wn10_data", "_MODEL_INFO_"):
+        source = os.path.join(src, f"{name}_{pie_version}" if name == "wn10_data" else f"{name}{pie_version}")
+        if not os.path.exists(source):
+            raise ValueError(f"WakeNet10 model {src} has no {pie_version} build for {target}")
+        shutil.copy2(source, os.path.join(dst, name))
+    print(f"Copied WakeNet10 model ({pie_version}): {src} -> {dst}")
+    return True
+
+
+def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets_dir, target=None):
     """Process SR models (wakenet and multinet) and generate srmodels.bin"""
     if not wakenet_model_dirs and not multinet_model_dirs:
         return None
@@ -173,7 +200,11 @@ def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets
         for wakenet_model_dir in wakenet_model_dirs:
             wakenet_name = os.path.basename(wakenet_model_dir)
             wakenet_dst = os.path.join(sr_models_build_dir, wakenet_name)
-            if copy_directory(wakenet_model_dir, wakenet_dst):
+            if wakenet_name.startswith("wn10"):
+                copied = copy_wn10_model(wakenet_model_dir, wakenet_dst, target)
+            else:
+                copied = copy_directory(wakenet_model_dir, wakenet_dst)
+            if copied:
                 models_processed += 1
                 print(f"Added wakenet model: {wakenet_name}")
     
@@ -741,7 +772,7 @@ def get_emoji_collection_path(default_emoji_collection, noto_fonts_path, project
 
 def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path,
                             emoji_collection_path, extra_files_path, output_path,
-                            multinet_model_info=None, font_bundle_id=None):
+                            multinet_model_info=None, font_bundle_id=None, target=None):
     """
     Build assets using integrated functions (no external dependencies)
     """
@@ -759,7 +790,7 @@ def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font
         print("Starting to build assets...")
         
         # Process each component
-        srmodels = process_sr_models(wakenet_model_paths, multinet_model_paths, temp_build_dir, assets_dir) if (wakenet_model_paths or multinet_model_paths) else None
+        srmodels = process_sr_models(wakenet_model_paths, multinet_model_paths, temp_build_dir, assets_dir, target) if (wakenet_model_paths or multinet_model_paths) else None
         text_font = process_text_font(text_font_path, assets_dir) if text_font_path else None
         emoji_collection = process_emoji_collection(emoji_collection_path, assets_dir) if emoji_collection_path else None
         extra_files = process_extra_files(extra_files_path, assets_dir) if extra_files_path else None
@@ -925,7 +956,8 @@ def main():
     # Build the assets
     success = build_assets_integrated(
         wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path,
-        extra_files_path, args.output, multinet_model_info, font_bundle_id)
+        extra_files_path, args.output, multinet_model_info, font_bundle_id,
+        read_target_from_sdkconfig(args.sdkconfig))
     
     if not success:
         sys.exit(1)

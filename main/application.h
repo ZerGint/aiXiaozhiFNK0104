@@ -180,6 +180,10 @@ private:
     int64_t media_handoff_idle_since_ms_ = 0;
     std::atomic<uint32_t> voice_session_epoch_{0};
     int clock_ticks_ = 0;
+    // Idle with the microphone not read (no wake word, no voice processing):
+    // seconds in a row, and whether turning the wake word back on failed.
+    int wake_word_off_seconds_ = 0;
+    bool wake_word_restore_failed_ = false;
     TaskHandle_t activation_task_handle_ = nullptr;
 
 

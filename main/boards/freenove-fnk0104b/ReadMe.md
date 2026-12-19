@@ -8,7 +8,7 @@ Current hardware configuration:
 
 - ILI9341 SPI display, 320x240 landscape;
 - FT6336 touch controller on I2C address `0x38`;
-- onboard ES8311 audio path (`internal_amp` only);
+- onboard ES8311 audio path, or an external I2S amplifier / DAC;
 - 1-bit SDMMC storage;
 - ESP32-S3 target.
 
@@ -35,6 +35,9 @@ transform. Fonts are replaced at compile time with smaller faces:
 The 240 px anime face artwork is scaled to 160 px with one LVGL transform on
 the face root only.
 
+Notes, the timer and the text files of the SD card work as on FNK0104S, see
+[there](../freenove-fnk0104s/ReadMe.md#notes-timer-and-text-files).
+
 ## Partitions and updates
 
 Both boards use `partitions/v2/16m_es3c.csv`: NVS 80 KiB at `0x9000`, otadata
@@ -51,8 +54,10 @@ installs the build of another language when it has the same or a newer
 version. The manifest check, the download and the installer apply the same
 rule.
 
-Published name: ES3C28P. The amplifier is chosen in Settings > Sound, as on
-S. Boards running firmware older than 1.3.0 use the old partition table and
+Published name: ES3C28P. The amplifier and the external output (mono or
+stereo: one MAX98357A, a MAX98357A I2S stereo module or a PCM5102A) are chosen
+in Settings > Sound. The pins are the same as on S, see
+[its wiring](../freenove-fnk0104s/ReadMe.md#external-i2s-speaker). Boards running firmware older than 1.3.0 use the old partition table and
 must be flashed once with the full image.
 
 Build with:

@@ -411,6 +411,11 @@ void McpServer::LogToolSummary() const {
              static_cast<unsigned>(tools_.size()),
              static_cast<unsigned>(tools_.size() - user_only_count),
              static_cast<unsigned>(user_only_count));
+    constexpr size_t kServerToolLimit = 32;
+    if (tools_.size() - user_only_count > kServerToolLimit) {
+        ESP_LOGE(TAG, "MCP_TOOL_LIMIT: the XiaoZhi server takes %u tools at most",
+                 static_cast<unsigned>(kServerToolLimit));
+    }
 }
 
 void McpServer::ParseMessage(const std::string& message) {
@@ -529,6 +534,12 @@ void McpServer::ParseMessage(const cJSON* json) {
 
 void McpServer::ReplyResult(int id, const std::string& result) {
     ESP_LOGI(TAG, "MCP_REPLY id=%d bytes=%u", id, static_cast<unsigned>(result.size()));
+    // The server closes the connection at a message of more than 8192 bytes.
+    constexpr size_t kMaxResultBytes = 8040;
+    if (result.size() > kMaxResultBytes) {
+        ReplyError(id, "the answer is too long, ask for less");
+        return;
+    }
     std::string payload = "{\"jsonrpc\":\"2.0\",\"id\":";
     payload += std::to_string(id) + ",\"result\":";
     payload += result;

@@ -10,7 +10,7 @@
 
 // Spectrum of the media PCM for the player's equalizer (ported from the
 // espP4_AI radio spectrum analyzer, fewer bands). Feed() is called from the
-// media output path and never waits; a low-priority task (PSRAM stack and
+// audio output task just before the sound is played and never waits; a low-priority task (PSRAM stack and
 // buffers, created on first use) runs a 1024-point FFT on the newest window
 // and publishes smoothed band levels 0..1. Idle unless the UI enables it.
 class SpectrumAnalyzer {
@@ -24,6 +24,8 @@ public:
     void SetFaceEnabled(bool enabled) { SetUser(kUserFace, enabled); }
     // Media PCM (mono) after rate conversion. Cheap when disabled.
     void Feed(const int16_t* samples, size_t count, uint32_t sample_rate);
+    // Interleaved L/R media PCM; mixed down to mono as it is buffered.
+    void FeedStereo(const int16_t* frames, size_t frame_count, uint32_t sample_rate);
     // Latest levels 0..1; false when the data is momentarily locked.
     bool ReadBands(std::array<float, kBands>& bands);
 

@@ -245,3 +245,50 @@ bool ParseAudiusTracks(const char* text, size_t size, int offset, std::vector<Au
     });
     return ok && found;
 }
+
+std::string NormalizeMusicName(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    bool space = true;
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80 && !std::isalnum(c)) {
+            if (!space) out.push_back(' ');
+            space = true;
+            continue;
+        }
+        space = false;
+        if ((c == 0xD0 || c == 0xD1) && i + 1 < text.size()) {
+            unsigned char d = static_cast<unsigned char>(text[++i]);
+            if (c == 0xD0 && d >= 0x90 && d <= 0x9F) d += 0x20;                  // А-П
+            else if (c == 0xD0 && d >= 0xA0 && d <= 0xAF) c = 0xD1, d -= 0x20;   // Р-Я
+            else if ((c == 0xD0 && d == 0x81) || (c == 0xD1 && d == 0x91)) c = 0xD0, d = 0xB5;  // Ё, ё -> е
+            out.push_back(static_cast<char>(c));
+            out.push_back(static_cast<char>(d));
+            continue;
+        }
+        out.push_back(static_cast<char>(c < 0x80 ? std::tolower(c) : c));
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::vector<std::string> MusicNameWords(const std::string& text) {
+    std::vector<std::string> words;
+    const std::string normalized = NormalizeMusicName(text);
+    size_t begin = 0;
+    while (begin < normalized.size()) {
+        size_t end = normalized.find(' ', begin);
+        if (end == std::string::npos) end = normalized.size();
+        words.push_back(normalized.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    return words;
+}
+
+bool HasAllMusicWords(const std::string& name, const std::vector<std::string>& words) {
+    for (const auto& word : words) {
+        if (name.find(word) == std::string::npos) return false;
+    }
+    return true;
+}

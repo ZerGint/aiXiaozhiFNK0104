@@ -4,6 +4,7 @@
 #include "lcd_display.h"
 #include "media/media_player.h"
 #include "media/radio_storage.h"
+#include "media/manual_radio.h"
 #include "assets/lang_config.h"
 #include "gif/lvgl_gif.h"
 #include "lvgl_theme.h"
@@ -37,6 +38,9 @@
 #endif
 #include <src/misc/cache/lv_cache.h>
 #include <src/misc/lv_timer.h>
+#include <src/core/lv_obj_private.h>
+#include <src/core/lv_obj_style_private.h>
+#include <src/themes/lv_theme_private.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -54,10 +58,28 @@
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
 #include <wifi_manager.h>
 #include "boards/freenove-fnk0104s/home_assistant_settings_server.h"
+#include "media/text_files.h"
+#include "notes/notes_service.h"
 #include "weather/weather_service.h"
 #endif
 
 #define TAG "LcdDisplay"
+
+// Portrait interface (Settings > Screen > Orientation, NVS display/portrait,
+// applied at start): the panel turns 90 degrees, the navigation column becomes
+// a row at the bottom and the pages stand above it.
+static bool s_portrait = false;
+// Portrait on FNK0104B: the canvas is 320x427 instead of 320x480, so the pages
+// are s_cut lower and the crowded places have a layout of their own.
+static bool s_short = false;
+static int s_cut = 0;
+// The player's list panel is wider and lower in portrait.
+static int s_list_dx = 0;
+static int s_list_dh = 0;
+// Screen bus clock (Settings > Screen, NVS display/slow_bus, applied at start):
+// the board's own clock, and whether half of it is in use.
+static int s_bus_hz = 0;
+static bool s_bus_slow = false;
 
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
 // FNK0104B runs the FNK0104S interface on a 320x240 panel. The layout code in
@@ -66,7 +88,8 @@
 // natively (no screen-wide transform layer) and touch hit-testing stays exact.
 // Width scales by 2/3 and height by 3/4; square sizes and radii use the width
 // factor so circles and square buttons keep their shape. Fonts are swapped for
-// the next smaller face at compile time.
+// the next smaller face at compile time. In portrait both scale by 3/4: the
+// canvas is 320x427 on the 240x320 panel.
 #define font_noto_sans_radio_16_4 font_noto_sans_radio_12_4
 #define font_noto_sans_radio_14_4 font_noto_sans_radio_12_4
 #define font_noto_sans_basic_30_4 font_noto_sans_basic_20_4
@@ -76,14 +99,12 @@
 #define FNK_B_SMALL_FONT (&lv_font_montserrat_10)
 // Overlays sized from the screen resolution use the same logical canvas.
 #undef LV_HOR_RES
-#define LV_HOR_RES 480
+#define LV_HOR_RES (s_portrait ? 320 : 480)
 #undef LV_VER_RES
-#define LV_VER_RES 320
+#define LV_VER_RES (s_portrait ? 427 : 320)
 
 namespace fnk_b_layout {
-constexpr int32_t kLogicalWidth = 480;
-constexpr int32_t kLogicalHeight = 320;
-constexpr int32_t kPanelWidth = 320;
+constexpr int32_t kLogicalHeight = 320;  // landscape; the height factor is the same in portrait
 constexpr int32_t kPanelHeight = 240;
 
 inline bool IsSpecial(int32_t value) {
@@ -95,7 +116,7 @@ inline int32_t Scale(int32_t value, int32_t num, int32_t den) {
     return value >= 0 ? (value * num + den / 2) / den : -((-value * num + den / 2) / den);
 }
 
-inline int32_t X(int32_t value) { return Scale(value, kPanelWidth, kLogicalWidth); }
+inline int32_t X(int32_t value) { return s_portrait ? Scale(value, 3, 4) : Scale(value, 2, 3); }
 inline int32_t Y(int32_t value) { return Scale(value, kPanelHeight, kLogicalHeight); }
 inline int32_t Stroke(int32_t value) {
     return value > 0 ? std::max<int32_t>(1, X(value)) : value;
@@ -190,6 +211,9 @@ int32_t PanelWidth(int32_t width) {
 #endif
 }
 
+// The side of the AI face on the canvas.
+int FaceBox() { return s_short ? 200 : 240; }
+
 int32_t TextWidth(const std::string& text, const lv_font_t* font) {
     lv_point_t size;
     lv_text_get_size(&size, text.c_str(), font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
@@ -200,6 +224,11 @@ std::string TrimSpaces(const std::string& text) {
     const size_t begin = text.find_first_not_of(' ');
     if (begin == std::string::npos) return std::string();
     return text.substr(begin, text.find_last_not_of(' ') - begin + 1);
+}
+
+// The height of the list of stations or tracks on the canvas, from y 40.
+int ListHeight() {
+    return s_short ? 125 : 190 + s_list_dh;  // FNK0104B in portrait: the pager is not under it
 }
 
 // One line that fits `width` panel pixels, cut at a UTF-8 character with "...".
@@ -476,22 +505,25 @@ static lv_obj_t* WeatherShape(lv_obj_t* parent, int x, int y, int w, int h, lv_c
     return object;
 }
 
-static void DrawWeatherIcon(lv_obj_t* root, WeatherIcon icon, bool large, bool night = false) {
+// `background` is the colour behind the icon (the moon is cut out with it);
+// on a light background the pale cloud, snow and moon get darker shades.
+static void DrawWeatherIcon(lv_obj_t* root, WeatherIcon icon, bool large, bool night, lv_color_t background,
+                            bool light_background) {
     lv_obj_clean(root);
     const int scale = large ? 2 : 1;
-    const lv_color_t sun_color = lv_color_hex(0xFFD54F);
-    const lv_color_t cloud_color = lv_color_hex(0xD7E3EE);
-    const lv_color_t rain_color = lv_color_hex(0x42A5F5);
+    const lv_color_t sun_color = lv_color_hex(light_background ? 0xF5B400 : 0xFFD54F);
+    const lv_color_t cloud_color = lv_color_hex(light_background ? 0x9FB3C6 : 0xD7E3EE);
+    const lv_color_t rain_color = lv_color_hex(light_background ? 0x1E88E5 : 0x42A5F5);
     const lv_color_t storm_color = lv_color_hex(0xFFC107);
-    const lv_color_t snow_color = lv_color_hex(0xEAF6FF);
-    const lv_color_t fog_color = lv_color_hex(0x90A4AE);
+    const lv_color_t snow_color = lv_color_hex(light_background ? 0x8FB4D6 : 0xEAF6FF);
+    const lv_color_t fog_color = lv_color_hex(light_background ? 0x7A8E99 : 0x90A4AE);
     if ((icon == WeatherIcon::Clear || icon == WeatherIcon::PartlyCloudy) && night) {
         // Crescent moon: a disc with a background-coloured disc cut out of its
         // lower right, so the crescent shows at the upper left and still peeks
         // out above the cloud for "partly cloudy".
-        WeatherShape(root, 4 * scale, 1 * scale, 13 * scale, 13 * scale, lv_color_hex(0xE6EEF8),
-                     LV_RADIUS_CIRCLE);
-        WeatherShape(root, 8 * scale, 3 * scale, 12 * scale, 12 * scale, kPanel2, LV_RADIUS_CIRCLE);
+        WeatherShape(root, 4 * scale, 1 * scale, 13 * scale, 13 * scale,
+                     lv_color_hex(light_background ? 0x8A9BB0 : 0xE6EEF8), LV_RADIUS_CIRCLE);
+        WeatherShape(root, 8 * scale, 3 * scale, 12 * scale, 12 * scale, background, LV_RADIUS_CIRCLE);
     } else if (icon == WeatherIcon::Clear || icon == WeatherIcon::PartlyCloudy) {
         WeatherShape(root, 5 * scale, 3 * scale, 12 * scale, 12 * scale, sun_color,
                      LV_RADIUS_CIRCLE);
@@ -692,6 +724,27 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     }
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
     lv_display_add_event_cb(display_, LcdDisplay::OnBootDisplayEvent, LV_EVENT_ALL, this);
+    s_portrait = Settings("display").GetBool("portrait", false);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    s_short = s_portrait;
+    s_cut = s_short ? 53 : 0;
+#endif
+    if (s_portrait) {
+        s_list_dx = 130;
+        s_list_dh = -52 - s_cut;
+    }
+    ESP_LOGI(TAG, "ORIENTATION %s", s_portrait ? "portrait" : "landscape");
+    {
+        const bool rotated = Settings("display").GetBool("rotate180", false);
+        if (rotated || s_portrait) {
+            // Settings > Screen. Without sw_rotate the port turns the panel itself
+            // (swap and mirror), and LVGL turns the touch points.
+            lvgl_port_lock(0);
+            lv_display_set_rotation(display_, s_portrait ? (rotated ? LV_DISPLAY_ROTATION_270 : LV_DISPLAY_ROTATION_90)
+                                                         : LV_DISPLAY_ROTATION_180);
+            lvgl_port_unlock();
+        }
+    }
 #endif
 
     if (offset_x != 0 || offset_y != 0) {
@@ -910,11 +963,11 @@ void LcdDisplay::UpdateStatusBar(bool update_all) {
     }
     if (ha_settings_button_ != nullptr) {
         lv_obj_set_style_bg_color(ha_settings_button_,
-                                  HomeAssistantSettingsServer::GetInstance().IsRunning() ? kAccent : kCard, 0);
+                                  HomeAssistantSettingsServer::GetInstance().IsRunning() ? kAccent : kCardHi, 0);
         auto* caption = lv_obj_get_child(ha_settings_button_, 0);
         if (caption != nullptr) {
             lv_label_set_text(caption, HomeAssistantSettingsServer::GetInstance().IsRunning()
-                                           ? Lang::Strings::UI_STOP : Lang::Strings::UI_SET_UP);
+                                           ? Lang::Strings::UI_STOP : Lang::Strings::UI_WEB_PORTAL);
         }
     }
 }
@@ -1440,6 +1493,63 @@ void LcdDisplay::ClearChatMessages() {
     ESP_LOGI(TAG, "Chat messages cleared");
 }
 #else
+// Portrait settings: a card whose controls cover its name gets the name on a
+// row of its own above them; then the cards are stacked 8 px apart and the
+// page scrolls. Panel pixels: the parenthesised calls bypass the FNK0104B
+// logical-canvas macros.
+static void RestackCardsForPortrait(lv_obj_t* page) {
+    lv_obj_update_layout(page);
+    int32_t y = 0;
+    const uint32_t count = lv_obj_get_child_count(page);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t* card = lv_obj_get_child(page, i);
+        if (lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN)) continue;
+        int32_t height = lv_obj_get_height(card);
+        const uint32_t parts = lv_obj_get_child_count(card);
+        lv_obj_t* title = parts > 0 ? lv_obj_get_child(card, 0) : nullptr;
+        if (title && lv_obj_check_type(title, &lv_label_class) && !lv_obj_has_flag(title, LV_OBJ_FLAG_HIDDEN)) {
+            lv_area_t card_area;
+            lv_area_t title_area;
+            lv_obj_get_coords(card, &card_area);
+            lv_obj_get_coords(title, &title_area);
+            const int32_t text_w = std::min<int32_t>(
+                lv_area_get_width(&title_area),
+                TextWidth(lv_label_get_text(title), lv_obj_get_style_text_font(title, LV_PART_MAIN)));
+            const int32_t text_right = title_area.x1 + text_w + PanelWidth(6);
+            int32_t first_top = INT32_MAX;
+            for (uint32_t j = 1; j < parts; ++j) {
+                lv_obj_t* part = lv_obj_get_child(card, j);
+                if (lv_obj_has_flag(part, LV_OBJ_FLAG_HIDDEN)) continue;
+                lv_area_t a;
+                lv_obj_get_coords(part, &a);
+                if (a.x1 < text_right && a.x2 > title_area.x1 && a.y1 < title_area.y2 && a.y2 > title_area.y1) {
+                    first_top = std::min<int32_t>(first_top, a.y1 - card_area.y1);
+                }
+            }
+            if (first_top != INT32_MAX) {
+                const int32_t delta = PanelWidth(8) + lv_area_get_height(&title_area) + PanelWidth(6) - first_top;
+                for (uint32_t j = 1; j < parts; ++j) {
+                    lv_obj_t* part = lv_obj_get_child(card, j);
+                    lv_area_t a;
+                    lv_obj_get_coords(part, &a);
+                    const int32_t top = a.y1 - card_area.y1;
+                    lv_obj_set_align(part, LV_ALIGN_TOP_LEFT);
+                    (lv_obj_set_pos)(part, a.x1 - card_area.x1, top >= first_top ? top + delta : top);
+                }
+                lv_obj_set_align(title, LV_ALIGN_TOP_LEFT);
+                lv_obj_set_pos(title, 12, 8);
+                height += delta;
+                (lv_obj_set_height)(card, height);
+            }
+        }
+        lv_obj_set_y(card, y);
+        y += height + PanelWidth(8);
+    }
+    lv_obj_add_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(page, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(page, LV_SCROLLBAR_MODE_AUTO);
+}
+
 void LcdDisplay::SetupUI() {
     // Prevent duplicate calls - if already called, return early
     if (setup_ui_called_) {
@@ -1471,7 +1581,7 @@ void LcdDisplay::SetupUI() {
     /* Bottom layer: emoji_box_ - centered display */
     emoji_box_ = lv_obj_create(screen);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-    lv_obj_set_size(emoji_box_, 240, 240);
+    lv_obj_set_size(emoji_box_, FaceBox(), FaceBox());
 #else
     lv_obj_set_size(emoji_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
 #endif
@@ -1500,7 +1610,7 @@ void LcdDisplay::SetupUI() {
        one is created. The neon picture is drawn at the face box size. */
     anime_face_root_ = emoji_box_;
     anime_face_.SetNeon(avatar_neon_);
-    if (anime_face_.Initialize(anime_face_root_, width_, height_, PanelWidth(240))) {
+    if (anime_face_.Initialize(anime_face_root_, width_, height_, PanelWidth(FaceBox()))) {
         anime_face_root_ = anime_face_.Root();
         anime_face_timer_ = lv_timer_create([](lv_timer_t* t) {
             auto* self = static_cast<LcdDisplay*>(lv_timer_get_user_data(t));
@@ -1508,15 +1618,7 @@ void LcdDisplay::SetupUI() {
         }, 33, this);
         lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
-#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-        if (!avatar_neon_) {
-            // The anime artwork is a fixed 240 px composition. Scale its root
-            // to the 160 px face box; the transform layer covers only the face.
-            lv_obj_set_style_transform_pivot_x(anime_face_root_, 120, 0);
-            lv_obj_set_style_transform_pivot_y(anime_face_root_, 120, 0);
-            lv_obj_set_style_transform_scale(anime_face_root_, 171, 0);
-        }
-#endif
+        FitFaceRoot();
     }
 #endif
 
@@ -1712,6 +1814,9 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_color(top_bar_, kTop, 0);
     lv_obj_set_style_bg_opa(top_bar_, LV_OPA_COVER, 0);
     DisableScroll(top_bar_);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    ApplyFnkChrome();
+#endif
     if (!top_volume_value_label_) {
         auto icons = lv_obj_get_parent(battery_label_);
         top_volume_value_label_ = lv_label_create(icons);
@@ -1807,7 +1912,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_size(top_status_group, 160, 34);
     lv_obj_set_style_pad_all(top_status_group, 0, 0);
     lv_obj_set_layout(top_status_group, LV_LAYOUT_NONE);
-    lv_obj_set_pos(top_status_group, 318, 5);
+    lv_obj_set_pos(top_status_group, s_portrait ? 164 : 318, 5);
     lv_obj_set_style_pad_all(top_status_group, 0, 0);
     lv_obj_remove_flag(top_status_group, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
     lv_obj_set_scrollbar_mode(top_status_group, LV_SCROLLBAR_MODE_OFF);
@@ -1820,16 +1925,17 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_align(top_volume_value_label_, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_align(top_battery_value_label_, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_pos(mute_label_, 0, 0);
-    lv_obj_set_pos(top_volume_value_label_, 28, 0);
-    lv_obj_set_pos(battery_label_, 78, 0);
-    lv_obj_set_pos(top_battery_value_label_, 106, 0);
+    // Portrait: the value a little further from the speaker, with room for "100%".
+    lv_obj_set_pos(top_volume_value_label_, s_portrait ? 32 : 28, 0);
+    lv_obj_set_pos(battery_label_, s_portrait ? 84 : 78, 0);
+    lv_obj_set_pos(top_battery_value_label_, s_portrait ? 112 : 106, 0);
     lv_obj_set_style_margin_left(top_volume_value_label_, 0, 0);
     lv_obj_set_style_margin_left(battery_label_, 20, 0);
     lv_obj_set_style_margin_left(top_battery_value_label_, 10, 0);
     // A tap on the speaker icon or the volume value (318..378) opens the
     // volume popup; the rest of the status bar does nothing.
     volume_hit_ = lv_obj_create(top_bar_);
-    lv_obj_set_pos(volume_hit_, 306, 0);
+    lv_obj_set_pos(volume_hit_, s_portrait ? 152 : 306, 0);
     lv_obj_set_size(volume_hit_, 84, 34);
     lv_obj_set_style_bg_opa(volume_hit_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(volume_hit_, 0, 0);
@@ -1838,30 +1944,55 @@ void LcdDisplay::SetupUI() {
     DisableScroll(volume_hit_);
     lv_obj_add_flag(volume_hit_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(volume_hit_, fnk_top_bar_cb, LV_EVENT_ALL, this);
-    auto nav = panel(screen, 0, 38, 64, 276, kNav);
+    // Portrait: a row at the bottom instead of the column on the left.
+    auto nav = s_portrait ? panel(screen, 0, 428 - s_cut, 320, 52, kNav) : panel(screen, 0, 38, 64, 276, kNav);
     LogUiMemory("UI_MEM_AFTER_COMMON_SHELL");
-    const char* names[] = {"AI", "", "", ""};
+    const char* names[] = {"AI", "", "", "", "", "", ""};
     constexpr int nav_button_height = 56;
     constexpr int nav_button_spacing = 4;
-    // Without the GEN tab the other three share the same column height
-    // (4..240): 76 px each instead of 56.
+    // The buttons share the column height (4..240): 56 px each, 44 with GEN.
+    // The last one swaps the others for the second menu (notes, text files).
     gen_tab_enabled_ = Settings("display").GetBool("gen_tab", false);
-    const int nav_count = gen_tab_enabled_ ? 4 : 3;
+    constexpr int kNavNotes = 4, kNavText = 5, kNavMore = 6;
+    const int nav_count = gen_tab_enabled_ ? 5 : 4;
     const int nav_height = (4 * nav_button_height + 3 * nav_button_spacing - (nav_count - 1) * nav_button_spacing) / nav_count;
-    for (int i = 0; i < nav_count; ++i) {
-        auto obj = button(nav, names[i], 4, 4 + i * (nav_height + nav_button_spacing), 56, nav_height);
-        nav_buttons_[i] = obj;
+    // Portrait: the tabs and the settings button share the row.
+    const int nav_slot_w = (320 - 4 - (nav_count + 1) * 4) / (nav_count + 1);
+    const int nav_button_h = s_portrait ? 44 : nav_height;
+    for (int i = 0; i <= kNavMore; ++i) {
+        if (i == 3 && !gen_tab_enabled_) continue;
+        const int slot = i == kNavMore ? nav_count - 1 : i >= kNavNotes ? i - kNavNotes : i;
+        auto obj = s_portrait ? button(nav, names[i], 4 + slot * (nav_slot_w + 4), 4, nav_slot_w, nav_button_h)
+                              : button(nav, names[i], 4, 4 + slot * (nav_height + nav_button_spacing), 56, nav_height);
+        if (i == kNavMore) nav_more_button_ = obj;
+        else nav_buttons_[i] = obj;
         // Code-native icons avoid depending on missing font glyphs.
         // Radio and music icons are centred in the button (drawn for 56x56).
-        const int icon_dx = i == 2 ? 5 : 0;
-        const int icon_dy = ((i == 1 || i == 2) ? 9 : 0) + (nav_height - nav_button_height) / 2;
+        const int icon_dx = (i == 2 ? 5 : 0) + (s_portrait ? (nav_slot_w - 56) / 2 : 0);
+        const int icon_dy = ((i == 1 || i == 2) ? 9 : 0) + (nav_button_h - nav_button_height) / 2;
         // Drawn icons start grey; UpdateServiceIndicators() turns them green
         // while their source plays.
+        lv_obj_t* icon_parent = obj;
+        if (i == 1 || i == 2) {
+            auto box = lv_obj_create(obj);
+            lv_obj_set_pos(box, 0, 0);
+            lv_obj_set_size(box, lv_pct(100), lv_pct(100));
+            lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(box, 0, 0);
+            lv_obj_set_style_pad_all(box, 0, 0);
+            lv_obj_set_style_transform_pivot_x(box, lv_pct(50), 0);
+            lv_obj_set_style_transform_pivot_y(box, lv_pct(50), 0);
+            DisableScroll(box);
+            lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+            nav_icon_boxes_[i - 1] = box;
+            icon_parent = box;
+        }
         auto stroke = [&](int x, int y, int w, int h, int radius = 0) {
-            auto part = panel(obj, x + icon_dx, y + icon_dy, w, h, kMuted);
+            auto part = panel(icon_parent, x + icon_dx, y + icon_dy, w, h, kMuted);
             lv_obj_set_style_radius(part, radius, 0);
             lv_obj_remove_flag(part, LV_OBJ_FLAG_CLICKABLE);
             if (i == 1 || i == 2) nav_icon_parts_[i - 1].push_back(part);
+            return part;
         };
         if (i == 2) { // Double musical note.
             stroke(17, 7, 3, 19);
@@ -1870,7 +2001,7 @@ void LcdDisplay::SetupUI() {
             stroke(10, 23, 10, 7, 4);
             stroke(26, 23, 10, 7, 4);
         } else if (i == 1) { // Radio receiver and aerial.
-            auto receiver = panel(obj, 12, 14 + icon_dy, 32, 19, kCard);
+            auto receiver = panel(icon_parent, 12 + icon_dx, 14 + icon_dy, 32, 19, kCard);
             lv_obj_set_style_border_width(receiver, 2, 0);
             lv_obj_set_style_border_color(receiver, kMuted, 0);
             lv_obj_set_style_radius(receiver, 4, 0);
@@ -1880,6 +2011,26 @@ void LcdDisplay::SetupUI() {
             stroke(17, 19, 8, 9, 4);
             stroke(29, 19, 10, 2);
             stroke(29, 25, 10, 2);
+        } else if (i == kNavNotes) { // A sheet with lines.
+            auto sheet = panel(icon_parent, 16 + icon_dx, 14 + icon_dy, 24, 29, kMuted);
+            lv_obj_set_style_bg_opa(sheet, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(sheet, 3, 0);
+            lv_obj_set_style_border_color(sheet, kMuted, 0);
+            lv_obj_set_style_radius(sheet, 4, 0);
+            lv_obj_remove_flag(sheet, LV_OBJ_FLAG_CLICKABLE);
+            stroke(22, 21, 12, 2);
+            stroke(22, 27, 12, 2);
+            stroke(22, 33, 7, 2);
+        } else if (i == kNavText) { // The letter T.
+            stroke(16, 15, 24, 4);
+            stroke(16, 15, 3, 9);
+            stroke(37, 15, 3, 9);
+            stroke(26, 15, 4, 26);
+            stroke(21, 38, 14, 3);
+        } else if (i == kNavMore) { // Three dots, an arrow while the second menu is open.
+            for (int dot = 0; dot < 3; ++dot) nav_more_dots_[dot] = stroke(15 + dot * 10, 25, 6, 6, 3);
+            lv_label_set_text(lv_obj_get_child(obj, 0), MATERIAL_SYMBOLS_ARROW_BACK);
+            lv_obj_set_style_text_font(lv_obj_get_child(obj, 0), &BUILTIN_ICON_FONT, 0);
         }
 
         lv_obj_align(lv_obj_get_child(obj, 0), LV_ALIGN_CENTER, 0, 0);
@@ -1906,14 +2057,22 @@ void LcdDisplay::SetupUI() {
             auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
             auto target = static_cast<lv_obj_t*>(lv_event_get_target(e));
             int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
-            self->SwitchTab(index == 0 ? 0 : index == 1 ? 2 : index == 2 ? 1 : 3);
+            if (index == kNavMore) {
+                self->nav_extra_ = !self->nav_extra_;
+                self->UpdateNavButtons();
+                return;
+            }
+            self->SwitchTab(index == 1 ? 2 : index == 2 ? 1 : index);
         }, LV_EVENT_CLICKED, this);
         lv_obj_set_style_border_width(obj, 1, 0);
         lv_obj_set_style_border_color(obj, i == 0 ? kAccent : kBorder, 0);
     }
+    UpdateNavButtons();
     // Settings entry in the former firmware-version slot, below the four
     // navigation buttons (which end at y=240).
-    settings_button_ = button(nav, MATERIAL_SYMBOLS_SETTINGS, 4, 244, 56, 28);
+    settings_button_ = s_portrait ? button(nav, MATERIAL_SYMBOLS_SETTINGS, 4 + nav_count * (nav_slot_w + 4), 4,
+                                           nav_slot_w, nav_button_h)
+                                  : button(nav, MATERIAL_SYMBOLS_SETTINGS, 4, 244, 56, 28);
     lv_obj_set_style_text_font(lv_obj_get_child(settings_button_, 0), &BUILTIN_ICON_FONT, 0);
     lv_obj_set_style_border_width(settings_button_, 1, 0);
     lv_obj_set_style_border_color(settings_button_, ui_theme::Active().edge, 0);
@@ -1925,13 +2084,16 @@ void LcdDisplay::SetupUI() {
 
     // Settings menu: covers the navigation column and the page area; the top
     // status bar stays visible above it.
-    settings_root_ = panel(screen, 0, 38, 480, 276, kBg);
-    auto settings_nav = panel(settings_root_, 0, 0, 64, 276, kNav);
+    // Portrait: the section buttons take the place of the bottom row.
+    settings_root_ = s_portrait ? panel(screen, 0, 38, 320, 442 - s_cut, kBg) : panel(screen, 0, 38, 480, 276, kBg);
+    auto settings_nav = s_portrait ? panel(settings_root_, 0, 390 - s_cut, 320, 52, kNav) : panel(settings_root_, 0, 0, 64, 276, kNav);
+    constexpr int kSettingsSlotW = (320 - 4 - 5 * 4) / 5;
     static const char* const kSettingsIcons[4] = {MATERIAL_SYMBOLS_WIFI, MATERIAL_SYMBOLS_BRIGHTNESS_6,
                                                   MATERIAL_SYMBOLS_VOLUME_UP, MATERIAL_SYMBOLS_MEMORY};
     for (int i = 0; i < 4; ++i) {
-        auto obj = button(settings_nav, kSettingsIcons[i], 4,
-                          4 + i * (nav_button_height + nav_button_spacing), 56, nav_button_height);
+        auto obj = s_portrait ? button(settings_nav, kSettingsIcons[i], 4 + i * (kSettingsSlotW + 4), 4, kSettingsSlotW, 44)
+                              : button(settings_nav, kSettingsIcons[i], 4,
+                                       4 + i * (nav_button_height + nav_button_spacing), 56, nav_button_height);
         auto icon = lv_obj_get_child(obj, 0);
         lv_obj_set_style_text_font(icon, &BUILTIN_ICON_FONT, 0);
         lv_obj_set_style_border_width(obj, 1, 0);
@@ -1944,7 +2106,9 @@ void LcdDisplay::SetupUI() {
         }, LV_EVENT_CLICKED, this);
         settings_section_buttons_[i] = obj;
     }
-    auto settings_back = button(settings_nav, MATERIAL_SYMBOLS_ARROW_BACK, 4, 244, 56, 28);
+    auto settings_back = s_portrait ? button(settings_nav, MATERIAL_SYMBOLS_ARROW_BACK, 4 + 4 * (kSettingsSlotW + 4), 4,
+                                             kSettingsSlotW, 44)
+                                    : button(settings_nav, MATERIAL_SYMBOLS_ARROW_BACK, 4, 244, 56, 28);
     lv_obj_set_style_text_font(lv_obj_get_child(settings_back, 0), &BUILTIN_ICON_FONT, 0);
     lv_obj_set_style_border_width(settings_back, 1, 0);
     lv_obj_set_style_border_color(settings_back, ui_theme::Active().edge, 0);
@@ -1956,15 +2120,15 @@ void LcdDisplay::SetupUI() {
 
     // ---- Page frame: section header (accent bar, title, hint) and a page
     // area holding rounded cards. All coordinates are in the S 480x320 canvas.
-    auto settings_content = panel(settings_root_, 66, 0, 408, 276, kPanel);
-    auto title_bar = panel(settings_content, 12, 14, 4, 24, kAccent);
-    lv_obj_set_style_radius(title_bar, 2, 0);
+    auto settings_content = s_portrait ? panel(settings_root_, 0, 0, 320, 388 - s_cut, kPanel)
+                                       : panel(settings_root_, 66, 0, 408, 276, kPanel);
+    // No section title row: the highlighted icon on the left names the
+    // section, and the cards get the whole height.
     settings_title_label_ = label(settings_content, "", 26, 16, 370, kAccent);
-    lv_obj_set_style_text_font(settings_title_label_, &font_noto_sans_radio_16_4, 0);
-    auto divider = panel(settings_content, 12, 50, 384, 1, kBorder);
-    (void)divider;
+    lv_obj_add_flag(settings_title_label_, LV_OBJ_FLAG_HIDDEN);
     for (int i = 0; i < 4; ++i) {
-        settings_pages_[i] = panel(settings_content, 0, 56, 408, 220, kPanel);
+        settings_pages_[i] = s_portrait ? panel(settings_content, 0, 6, 320, 382 - s_cut, kPanel)
+                                        : panel(settings_content, 0, 6, 408, 270, kPanel);
         lv_obj_add_flag(settings_pages_[i], LV_OBJ_FLAG_HIDDEN);
         // A thin accent scrollbar, shown whenever the page is longer than the screen.
         lv_obj_set_style_width(settings_pages_[i], 4, LV_PART_SCROLLBAR);
@@ -1975,8 +2139,9 @@ void LcdDisplay::SetupUI() {
 
     auto big = [](lv_obj_t* obj) { lv_obj_set_style_text_font(obj, &font_noto_sans_radio_16_4, 0); };
     // Cards: a rounded group with its name in the top-left corner.
+    const int card_w = s_portrait ? 300 : 388;
     auto card = [&](lv_obj_t* page, int y, int h, const char* name) {
-        auto obj = panel(page, 10, y, 388, h, kCard);
+        auto obj = panel(page, 10, y, card_w, h, kCard);
         lv_obj_set_style_radius(obj, 10, 0);
         lv_obj_set_style_border_width(obj, 0, 0);
         auto title = label(obj, name, 12, 8, 220, kText);
@@ -1999,7 +2164,7 @@ void LcdDisplay::SetupUI() {
     auto info_row = [&](lv_obj_t* parent, int y, const char* name) {
         auto key = label(parent, name, 12, y, 100, kMuted);
         big(key);
-        auto value = label(parent, "--", 112, y, 264, kText);
+        auto value = label(parent, "--", 112, y, card_w - 124, kText);
         big(value);
         return value;
     };
@@ -2007,46 +2172,78 @@ void LcdDisplay::SetupUI() {
     // ---- Network.
     {
         auto wifi = card(settings_pages_[0], 0, 106, "Wi-Fi");
-        settings_wifi_status_label_ = label(wifi, "", 150, 8, 226, kMuted);
+        settings_wifi_status_label_ = label(wifi, "", card_w - 238, 8, 226, kMuted);
         big(settings_wifi_status_label_);
         lv_obj_set_style_text_align(settings_wifi_status_label_, LV_TEXT_ALIGN_RIGHT, 0);
         settings_wifi_ssid_label_ = info_row(wifi, 34, Lang::Strings::UI_NETWORK);
         settings_wifi_signal_label_ = info_row(wifi, 58, Lang::Strings::UI_SIGNAL);
-        lv_obj_set_width(settings_wifi_signal_label_, 200);
-        settings_wifi_ip_label_ = info_row(wifi, 82, Lang::Strings::UI_IP_ADDRESS);
+        // Portrait: the quality on the first line, the power and the bars on
+        // the second (UpdateSettingsInfo() writes the two lines).
+        lv_obj_set_width(settings_wifi_signal_label_, s_portrait ? card_w - 186 : 200);
+        if (s_portrait) lv_obj_set_height(wifi, 130);
+        const int ip_y = s_portrait ? 106 : 82;
+        const int bars_bottom = s_portrait ? 98 : 76;
+        settings_wifi_ip_label_ = info_row(wifi, ip_y, Lang::Strings::UI_IP_ADDRESS);
         for (int i = 0; i < 4; ++i) {
             // Signal bars, filled by UpdateSettingsInfo().
             const int h = 6 + i * 4;
-            settings_signal_bars_[i] = panel(wifi, 330 + i * 10, 76 - h, 6, h, kBorder);
+            settings_signal_bars_[i] = panel(wifi, card_w - 58 + i * 10, bars_bottom - h, 6, h, kBorder);
             lv_obj_set_style_radius(settings_signal_bars_[i], 1, 0);
         }
-        auto ha = card(settings_pages_[0], 112, 46, "Home Assistant");
-        lv_obj_align(lv_obj_get_child(ha, 0), LV_ALIGN_LEFT_MID, 12, 0);
+        auto ha = card(settings_pages_[0], 112, 46, Lang::Strings::UI_HA_RADIO_SETUP);
+        // A gear in front of the title says "settings"; the title goes on two lines when it does not fit beside the button.
+        auto* ha_gear = lv_label_create(ha);
+        lv_label_set_text(ha_gear, MATERIAL_SYMBOLS_SETTINGS);
+        lv_obj_set_style_text_font(ha_gear, &BUILTIN_ICON_FONT, 0);
+        lv_obj_set_style_text_color(ha_gear, kText, 0);
+        lv_obj_align(ha_gear, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_align(lv_obj_get_child(ha, 0), LV_ALIGN_LEFT_MID, 44, 0);
+        lv_obj_set_width(lv_obj_get_child(ha, 0), 204);
+        lv_label_set_long_mode(lv_obj_get_child(ha, 0), LV_LABEL_LONG_WRAP);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
         style_control(ha_settings_button_, 124, 34);
         place(ha_settings_button_, ha, LV_ALIGN_RIGHT_MID, -12, 0);
         if (ha_settings_button_) big(lv_obj_get_child(ha_settings_button_, 0));
+        if (s_portrait) {
+            // The title beside the gear, the button under it.
+            lv_obj_set_height(ha, 92);
+            lv_obj_align(ha_gear, LV_ALIGN_TOP_LEFT, 12, 8);
+            lv_obj_set_width(lv_obj_get_child(ha, 0), card_w - 56);
+            lv_obj_align(lv_obj_get_child(ha, 0), LV_ALIGN_TOP_LEFT, 44, 8);
+            if (ha_settings_button_) lv_obj_align(ha_settings_button_, LV_ALIGN_BOTTOM_RIGHT, -12, -8);
+        }
 
         // Weather source, chosen by hand; the line below credits the source
         // of the data on screen (CC BY 4.0 of both services).
         auto weather = card(settings_pages_[0], 164, 56, Lang::Strings::UI_WEATHER);
-        static const char* const kWeatherSources[2] = {"Open-Meteo", "MET Norway"};
-        for (int i = 0; i < 2; ++i) {
-            auto choice = button(weather, kWeatherSources[i], 0, 0, 110, 28);
-            lv_obj_align(choice, LV_ALIGN_TOP_RIGHT, i == 0 ? -130 : -12, 5);
+        // Right to left: MET Norway, Open-Meteo, Yandex.
+        static const char* const kWeatherSources[3] = {"Open-Meteo", "MET Norway", Lang::Strings::UI_WEATHER_YANDEX};
+        const int source_w = s_portrait ? 99 : 106;
+        const int yandex_w = s_portrait ? 66 : 72;
+        for (int i = 0; i < 3; ++i) {
+            auto choice = button(weather, kWeatherSources[i], 0, 0, i == 2 ? yandex_w : source_w, 28);
+            lv_obj_align(choice, LV_ALIGN_TOP_RIGHT,
+                         i == 1 ? -12 : i == 0 ? -(12 + source_w + 6) : -(12 + 2 * (source_w + 6)), 5);
             lv_obj_set_style_radius(choice, 8, 0);
             big(lv_obj_get_child(choice, 0));
             lv_obj_add_event_cb(choice, [](lv_event_t* e) {
                 auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
                 auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
                 if (!self) return;
-                WeatherService::GetInstance().SelectProvider(target == self->settings_weather_buttons_[1] ? 1 : 0);
+                for (int source = 0; source < 3; ++source) {
+                    if (target == self->settings_weather_buttons_[source])
+                        WeatherService::GetInstance().SelectProvider(source);
+                }
                 self->UpdateSettingsInfo();
             }, LV_EVENT_CLICKED, this);
             settings_weather_buttons_[i] = choice;
         }
-        settings_weather_credit_ = label(weather, "", 12, 34, 364, kMuted);
+        settings_weather_credit_ = label(weather, "", 12, 34, card_w - 24, kMuted);
         lv_obj_set_style_text_font(settings_weather_credit_, &font_noto_sans_radio_14_4, 0);
+        if (s_short) {  // the credit goes on two lines
+            lv_label_set_long_mode(settings_weather_credit_, LV_LABEL_LONG_WRAP);
+            lv_obj_set_height(weather, 80);
+        }
 #endif
     }
 
@@ -2056,7 +2253,7 @@ void LcdDisplay::SetupUI() {
         style_control(brightness_val_label_, 60, 20);
         place(brightness_val_label_, bright, LV_ALIGN_TOP_RIGHT, -12, 8);
         if (brightness_val_label_) lv_obj_set_style_text_align(brightness_val_label_, LV_TEXT_ALIGN_RIGHT, 0);
-        if (brightness_slider_) lv_obj_set_size(brightness_slider_, 356, 12);
+        if (brightness_slider_) lv_obj_set_size(brightness_slider_, card_w - 32, 12);
         place(brightness_slider_, bright, LV_ALIGN_TOP_LEFT, 16, 42);
 
         auto dim = card(settings_pages_[1], 72, 92, Lang::Strings::UI_SCREENSAVER);
@@ -2070,6 +2267,20 @@ void LcdDisplay::SetupUI() {
         }
         style_control(auto_brightness_button_, 72, 30);
         place(auto_brightness_button_, dim, LV_ALIGN_TOP_RIGHT, -12, 8);
+        // Which screensaver: 1 clock and weather, 2 flip clock.
+        for (int i = 0; i < 2; ++i) {
+            auto choice = button(dim, i == 0 ? "1" : "2", 0, 0, 40, 30);
+            lv_obj_align(choice, LV_ALIGN_TOP_RIGHT, i == 0 ? -140 : -94, 8);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                if (self) self->SelectScreensaver(static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target))));
+            }, LV_EVENT_CLICKED, this);
+            saver_style_buttons_[i] = choice;
+        }
         auto after = label(dim, Lang::Strings::UI_AFTER, 12, 58, 60, kMuted);
         big(after);
         style_control(timeout_prev, 34, 32);
@@ -2084,6 +2295,14 @@ void LcdDisplay::SetupUI() {
             auto zero_caption = lv_obj_get_child(auto_brightness_zero_button_, 0);
             lv_label_set_text(zero_caption, Lang::Strings::UI_SCREEN_OFF);
             big(zero_caption);
+        }
+        if (s_portrait) {
+            // No room beside the timeout: "screen off" gets a row of its own.
+            lv_obj_set_height(dim, 132);
+            if (auto_brightness_zero_button_) {
+                lv_obj_set_width(auto_brightness_zero_button_, card_w - 24);
+                lv_obj_align(auto_brightness_zero_button_, LV_ALIGN_TOP_LEFT, 12, 92);
+            }
         }
 
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
@@ -2108,40 +2327,62 @@ void LcdDisplay::SetupUI() {
             avatar_buttons_[i] = choice;
         }
 
-        // Generated music on / off: the GEN tab and the Music Bridge voice
-        // commands (a restart applies it). The page scrolls for it.
+        // The page scrolls for the theme cards.
         lv_obj_add_flag(settings_pages_[1], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_scroll_dir(settings_pages_[1], LV_DIR_VER);
         lv_obj_set_scrollbar_mode(settings_pages_[1], LV_SCROLLBAR_MODE_AUTO);
-        auto gen = card(settings_pages_[1], 228, 48, Lang::Strings::UI_MUSIC_GENERATION);
-        lv_obj_align(lv_obj_get_child(gen, 0), LV_ALIGN_LEFT_MID, 12, 0);
-        settings_gen_button_ = lv_btn_create(gen);
-        style_control(settings_gen_button_, 72, 30);
-        lv_obj_set_style_border_width(settings_gen_button_, 0, 0);
-        lv_obj_align(settings_gen_button_, LV_ALIGN_RIGHT_MID, -12, 0);
-        auto gen_caption = lv_label_create(settings_gen_button_);
-        lv_obj_set_style_text_font(gen_caption, &font_noto_sans_radio_16_4, 0);
-        lv_label_set_text(gen_caption, gen_tab_enabled_ ? Lang::Strings::UI_ON : Lang::Strings::UI_OFF);
-        lv_obj_set_style_text_color(gen_caption, gen_tab_enabled_ ? kOnAccent : kText, 0);
-        lv_obj_set_style_bg_color(settings_gen_button_, gen_tab_enabled_ ? kAccent : kCardHi, 0);
-        lv_obj_center(gen_caption);
-        lv_obj_add_event_cb(settings_gen_button_, [](lv_event_t* e) {
-            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
-            if (!self) return;
-            self->ShowRestartDialog(self->gen_tab_enabled_
-                                        ? Lang::Strings::UI_GEN_OFF_CONFIRM
-                                        : Lang::Strings::UI_GEN_ON_CONFIRM,
-                                    &LcdDisplay::ApplyGenTab, nullptr);
-        }, LV_EVENT_CLICKED, this);
 
-        // Colour theme: a restart applies it.
-        auto themes = card(settings_pages_[1], 284, 118, Lang::Strings::UI_THEME);
+        // Colour theme: applied at once.
+        auto themes = card(settings_pages_[1], 228, 118, Lang::Strings::UI_THEME);
         for (int i = 0; i < ui_theme::kCount; ++i) {
-            auto choice = button(themes, ui_theme::kThemes[i].name, 0, 0, 176, 34);
-            lv_obj_align(choice, LV_ALIGN_TOP_LEFT, 12 + (i % 2) * 188, 36 + (i / 2) * 40);
+            const int theme_w = (card_w - 36) / 2;
+            auto choice = button(themes, ui_theme::kThemes[i].name, 0, 0, theme_w, 34);
+            lv_obj_align(choice, LV_ALIGN_TOP_LEFT, 12 + (i % 2) * (theme_w + 12), 36 + (i / 2) * 40);
             lv_obj_set_style_radius(choice, 8, 0);
             big(lv_obj_get_child(choice, 0));
-            const bool selected = i == ui_theme::ActiveIndex();
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
+                if (self) self->SelectTheme(index);
+            }, LV_EVENT_CLICKED, this);
+            if (i < 4) settings_theme_buttons_[i] = choice;
+        }
+        RefreshThemeChoice();
+
+        // Dark, light or auto: applied at once.
+        auto mode = card(settings_pages_[1], 352, 84, Lang::Strings::UI_THEME_MODE);
+        static const char* const kModeNames[3] = {Lang::Strings::UI_THEME_MODE_DARK, Lang::Strings::UI_THEME_MODE_LIGHT,
+                                                  Lang::Strings::UI_THEME_MODE_AUTO};
+        for (int i = 0; i < 3; ++i) {
+            const int mode_w = (card_w - 40) / 3;
+            auto choice = button(mode, kModeNames[i], 0, 0, mode_w, 34);
+            lv_obj_align(choice, LV_ALIGN_TOP_LEFT, 12 + i * (mode_w + 8), 40);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
+                if (self) self->SelectThemeMode(index);
+            }, LV_EVENT_CLICKED, this);
+            settings_theme_mode_buttons_[i] = choice;
+        }
+        RefreshThemeModeChoice();
+
+        // Screen rotation: 0 or 180 degrees, applied at once.
+        auto rotation = card(settings_pages_[1], 444, 48, Lang::Strings::UI_SCREEN_ROTATION);
+        lv_obj_align(lv_obj_get_child(rotation, 0), LV_ALIGN_LEFT_MID, 12, 0);
+        static const char* const kRotationNames[2] = {Lang::Strings::UI_ROTATION_0, Lang::Strings::UI_ROTATION_180};
+        const bool rotated = Settings("display").GetBool("rotate180", false);
+        for (int i = 0; i < 2; ++i) {
+            auto choice = button(rotation, kRotationNames[i], 0, 0, 96, 34);
+            lv_obj_align(choice, LV_ALIGN_RIGHT_MID, i == 0 ? -116 : -12, 0);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            const bool selected = (i == 1) == rotated;
             lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
             lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
             lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
@@ -2149,7 +2390,51 @@ void LcdDisplay::SetupUI() {
                 auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
                 auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
                 const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
-                if (self) self->SelectTheme(index);
+                if (self) self->SelectRotation(index == 1);
+            }, LV_EVENT_CLICKED, this);
+            settings_rotation_buttons_[i] = choice;
+        }
+        // Orientation: landscape or portrait (a restart applies it).
+        auto orientation = card(settings_pages_[1], 500, 84, Lang::Strings::UI_ORIENTATION);
+        static const char* const kOrientationNames[2] = {Lang::Strings::UI_ORIENTATION_LANDSCAPE,
+                                                         Lang::Strings::UI_ORIENTATION_PORTRAIT};
+        const int orientation_w = (card_w - 32) / 2;
+        for (int i = 0; i < 2; ++i) {
+            auto choice = button(orientation, kOrientationNames[i], 0, 0, orientation_w, 34);
+            lv_obj_align(choice, LV_ALIGN_TOP_LEFT, 12 + i * (orientation_w + 8), 40);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            const bool selected = (i == 1) == s_portrait;
+            lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                const bool portrait = reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)) == 1;
+                if (!self || portrait == s_portrait) return;
+                self->ShowRestartDialog(Lang::Strings::UI_ORIENTATION_CONFIRM, &LcdDisplay::ApplyOrientation, nullptr);
+            }, LV_EVENT_CLICKED, this);
+        }
+        // Screen bus clock: the board's own or half of it (a restart applies it).
+        auto clock = card(settings_pages_[1], 592, 84, Lang::Strings::UI_SCREEN_CLOCK);
+        for (int i = 0; i < 2; ++i) {
+            char name[24];
+            snprintf(name, sizeof(name), Lang::Strings::UI_MHZ_FORMAT, (i == 1 ? s_bus_hz / 2 : s_bus_hz) / 1000000);
+            auto choice = button(clock, name, 0, 0, orientation_w, 34);
+            lv_obj_align(choice, LV_ALIGN_TOP_LEFT, 12 + i * (orientation_w + 8), 40);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            const bool selected = (i == 1) == s_bus_slow;
+            lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                const bool slow = reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)) == 1;
+                if (!self || slow == s_bus_slow) return;
+                self->ShowRestartDialog(Lang::Strings::UI_SCREEN_CLOCK_CONFIRM, &LcdDisplay::ApplyBusClock, nullptr);
             }, LV_EVENT_CLICKED, this);
         }
 #endif
@@ -2159,7 +2444,7 @@ void LcdDisplay::SetupUI() {
     {
         auto volume = card(settings_pages_[2], 0, 56, Lang::Strings::UI_VOLUME);
         settings_volume_slider_ = lv_slider_create(volume);
-        lv_obj_set_size(settings_volume_slider_, 356, 12);
+        lv_obj_set_size(settings_volume_slider_, card_w - 32, 12);
         lv_obj_set_pos(settings_volume_slider_, 16, 38);
         lv_slider_set_range(settings_volume_slider_, 0, 100);
         auto codec = Board::GetInstance().GetAudioCodec();
@@ -2167,7 +2452,7 @@ void LcdDisplay::SetupUI() {
         lv_obj_set_style_bg_color(settings_volume_slider_, ui_theme::Active().track, LV_PART_MAIN);
         lv_obj_set_style_bg_color(settings_volume_slider_, ui_theme::Active().accent2, LV_PART_INDICATOR);
         lv_obj_set_style_bg_color(settings_volume_slider_, ui_theme::Active().knob, LV_PART_KNOB);
-        settings_volume_label_ = label(volume, "", 316, 8, 60, kText);
+        settings_volume_label_ = label(volume, "", card_w - 72, 8, 60, kText);
         big(settings_volume_label_);
         lv_obj_set_style_text_align(settings_volume_label_, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_text_fmt(settings_volume_label_, "%d%%", codec ? codec->output_volume() : 0);
@@ -2186,11 +2471,11 @@ void LcdDisplay::SetupUI() {
 
         // Microphone activity: raw input level, refreshed by UpdateSettingsInfo().
         auto mic = card(settings_pages_[2], 62, 56, Lang::Strings::UI_MICROPHONE);
-        settings_mic_label_ = label(mic, "--", 236, 8, 140, kMuted);
+        settings_mic_label_ = label(mic, "--", card_w - 152, 8, 140, kMuted);
         big(settings_mic_label_);
         lv_obj_set_style_text_align(settings_mic_label_, LV_TEXT_ALIGN_RIGHT, 0);
         settings_mic_bar_ = lv_bar_create(mic);
-        lv_obj_set_size(settings_mic_bar_, 356, 12);
+        lv_obj_set_size(settings_mic_bar_, card_w - 32, 12);
         lv_obj_set_pos(settings_mic_bar_, 16, 38);
         lv_bar_set_range(settings_mic_bar_, 0, 100);
         lv_bar_set_value(settings_mic_bar_, 0, LV_ANIM_OFF);
@@ -2233,45 +2518,48 @@ void LcdDisplay::SetupUI() {
         // Wake word: a restart applies it; the list is filled on opening the page.
         auto wake_title = label(autoplay, Lang::Strings::UI_WAKE_WORD, 12, 56, 200, kText);
         big(wake_title);
-        settings_wake_dropdown_ = lv_dropdown_create(autoplay);
-        lv_obj_set_size(settings_wake_dropdown_, 150, 32);
-        lv_obj_align(settings_wake_dropdown_, LV_ALIGN_TOP_RIGHT, -12, 50);
-        lv_obj_set_style_bg_color(settings_wake_dropdown_, kCardHi, 0);
-        lv_obj_set_style_border_width(settings_wake_dropdown_, 0, 0);
-        lv_obj_set_style_radius(settings_wake_dropdown_, 8, 0);
-        lv_obj_set_style_text_color(settings_wake_dropdown_, kText, 0);
-        lv_obj_set_style_text_font(settings_wake_dropdown_, &font_noto_sans_radio_16_4, 0);
-        lv_obj_set_style_pad_ver(settings_wake_dropdown_, 4, 0);
-        lv_dropdown_set_dir(settings_wake_dropdown_, LV_DIR_TOP);  // the last row: the list opens upwards
-        lv_dropdown_set_symbol(settings_wake_dropdown_, nullptr);
-        if (lv_obj_t* list = lv_dropdown_get_list(settings_wake_dropdown_)) {
-            lv_obj_set_style_bg_color(list, kCard, 0);
-            lv_obj_set_style_border_color(list, kAccent, 0);
-            lv_obj_set_style_text_color(list, kText, 0);
-            lv_obj_set_style_text_font(list, &font_noto_sans_radio_16_4, 0);
-            lv_obj_set_style_bg_color(list, kAccent, static_cast<lv_style_selector_t>(LV_PART_SELECTED) | LV_STATE_CHECKED);
+        // The same button and upward list as the language (the last row of the card).
+        settings_wake_button_ = MakeChoiceButton(autoplay, 176);
+        lv_obj_align(settings_wake_button_, LV_ALIGN_TOP_RIGHT, -12, 50);
+        if (s_portrait) {
+            // Under its name: the name and the button do not fit in one row.
+            lv_obj_align(settings_wake_button_, LV_ALIGN_TOP_RIGHT, -12, 84);
+            lv_obj_set_height(autoplay, 130);
         }
-        lv_obj_add_event_cb(settings_wake_dropdown_, [](lv_event_t* e) {
+        lv_obj_add_event_cb(settings_wake_button_, [](lv_event_t* e) {
             auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
-            if (!self) return;
-            const int option = static_cast<int>(lv_dropdown_get_selected(self->settings_wake_dropdown_));
-            if (option < 0 || option >= self->settings_wake_option_count_) return;
-            const int index = self->settings_wake_options_[option];
-            if (index == wake_choice::ActiveIndex()) return;
-            self->wake_pending_index_ = index;
-            char text[160];
-            snprintf(text, sizeof(text),
-                     Lang::Strings::UI_WAKE_WORD_CONFIRM,
-                     wake_choice::kNames[index]);
-            self->ShowRestartDialog(text, &LcdDisplay::ApplyWakeWord, &LcdDisplay::CancelWakeWord);
-        }, LV_EVENT_VALUE_CHANGED, this);
+            if (self) self->ToggleWakePopup();
+        }, LV_EVENT_CLICKED, this);
         RefreshWakeWordChoice();
 
         // Speaker amplifier: built-in or external (a restart applies it).
         lv_obj_add_flag(settings_pages_[2], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_scroll_dir(settings_pages_[2], LV_DIR_VER);
         lv_obj_set_scrollbar_mode(settings_pages_[2], LV_SCROLLBAR_MODE_AUTO);
-        auto amp = card(settings_pages_[2], 224, 48, Lang::Strings::UI_AMPLIFIER);
+        // Generated music on / off: the GEN tab and the Music Bridge voice
+        // commands (a restart applies it), with the other music settings.
+        auto gen = card(settings_pages_[2], 224, 48, Lang::Strings::UI_MUSIC_GENERATION);
+        lv_obj_align(lv_obj_get_child(gen, 0), LV_ALIGN_LEFT_MID, 12, 0);
+        settings_gen_button_ = lv_btn_create(gen);
+        style_control(settings_gen_button_, 72, 30);
+        lv_obj_set_style_border_width(settings_gen_button_, 0, 0);
+        lv_obj_align(settings_gen_button_, LV_ALIGN_RIGHT_MID, -12, 0);
+        auto gen_caption = lv_label_create(settings_gen_button_);
+        lv_obj_set_style_text_font(gen_caption, &font_noto_sans_radio_16_4, 0);
+        lv_label_set_text(gen_caption, gen_tab_enabled_ ? Lang::Strings::UI_ON : Lang::Strings::UI_OFF);
+        lv_obj_set_style_text_color(gen_caption, gen_tab_enabled_ ? kOnAccent : kText, 0);
+        lv_obj_set_style_bg_color(settings_gen_button_, gen_tab_enabled_ ? kAccent : kCardHi, 0);
+        lv_obj_center(gen_caption);
+        lv_obj_add_event_cb(settings_gen_button_, [](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            if (!self) return;
+            self->ShowRestartDialog(self->gen_tab_enabled_
+                                        ? Lang::Strings::UI_GEN_OFF_CONFIRM
+                                        : Lang::Strings::UI_GEN_ON_CONFIRM,
+                                    &LcdDisplay::ApplyGenTab, nullptr);
+        }, LV_EVENT_CLICKED, this);
+
+        auto amp = card(settings_pages_[2], 276, 48, Lang::Strings::UI_AMPLIFIER);
         lv_obj_align(lv_obj_get_child(amp, 0), LV_ALIGN_LEFT_MID, 12, 0);
         static const char* const kAmpNames[2] = {Lang::Strings::UI_AMP_INTERNAL, Lang::Strings::UI_AMP_EXTERNAL};
         for (int i = 0; i < 2; ++i) {
@@ -2292,8 +2580,41 @@ void LcdDisplay::SetupUI() {
             settings_amp_buttons_[i] = choice;
         }
 
+        // What sits on the external output: one MAX98357A (mono) or a stereo
+        // module, MAX98357A or PCM5102A (a restart applies it; used
+        // with "External").
+        auto dac = card(settings_pages_[2], 328, 48, Lang::Strings::UI_EXT_OUTPUT);
+        lv_obj_align(lv_obj_get_child(dac, 0), LV_ALIGN_LEFT_MID, 12, 0);
+        static const char* const kDacNames[2] = {Lang::Strings::UI_EXT_OUTPUT_AMP, Lang::Strings::UI_EXT_OUTPUT_DAC};
+        for (int i = 0; i < 2; ++i) {
+            auto choice = button(dac, kDacNames[i], 0, 0, 110, 34);
+            lv_obj_align(choice, LV_ALIGN_RIGHT_MID, i == 0 ? -130 : -12, 0);
+            lv_obj_set_style_radius(choice, 8, 0);
+            big(lv_obj_get_child(choice, 0));
+            const bool selected = (i == 1) == FnkExternalDacSelected();
+            lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
+            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
+                if (self) self->SelectExternalDac(index == 1);
+            }, LV_EVENT_CLICKED, this);
+            settings_dac_buttons_[i] = choice;
+        }
+        // Without the external amplifier there is nothing to choose; the saved
+        // choice stays visible, only dimmed.
+        if (!FnkExternalAmpSelected()) {
+            lv_obj_set_style_opa(lv_obj_get_child(dac, 0), LV_OPA_40, 0);
+            for (auto choice : settings_dac_buttons_) {
+                lv_obj_add_state(choice, LV_STATE_DISABLED);
+                lv_obj_set_style_opa(choice, LV_OPA_40, 0);
+            }
+        }
+
         // Microphone: built-in or external I2S (a restart applies it).
-        auto mic_input = card(settings_pages_[2], 276, 48, Lang::Strings::UI_MIC_INPUT);
+        auto mic_input = card(settings_pages_[2], 380, 48, Lang::Strings::UI_MIC_INPUT);
         lv_obj_align(lv_obj_get_child(mic_input, 0), LV_ALIGN_LEFT_MID, 12, 0);
         for (int i = 0; i < 2; ++i) {
             auto choice = button(mic_input, kAmpNames[i], 0, 0, 110, 34);
@@ -2314,7 +2635,7 @@ void LcdDisplay::SetupUI() {
         }
 
         // Gain of the microphone in use: - / + in 3 dB steps, applied at once.
-        auto mic_gain = card(settings_pages_[2], 328, 48, Lang::Strings::UI_MIC_GAIN);
+        auto mic_gain = card(settings_pages_[2], 432, 48, Lang::Strings::UI_MIC_GAIN);
         lv_obj_align(lv_obj_get_child(mic_gain, 0), LV_ALIGN_LEFT_MID, 12, 0);
         auto gain_minus = button(mic_gain, "-", 0, 0, 44, 34);
         lv_obj_align(gain_minus, LV_ALIGN_RIGHT_MID, -140, 0);
@@ -2338,6 +2659,31 @@ void LcdDisplay::SetupUI() {
             auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
             if (self) self->StepMicGain(1);
         }, LV_EVENT_CLICKED, this);
+
+#if CONFIG_FNK_AUDIUS_MUSIC
+        // Online music: a source switched off has no list in the player, and the assistant does not search it.
+        static const char* const kSourceNames[2] = {Lang::Strings::UI_SOURCE_AUDIUS, Lang::Strings::UI_SOURCE_BANDCAMP};
+        static const char* const kOnOff[2] = {Lang::Strings::UI_ON, Lang::Strings::UI_OFF};
+        for (int source = 0; source < 2; ++source) {
+            auto row = card(settings_pages_[2], 484 + source * 52, 48, kSourceNames[source]);
+            lv_obj_align(lv_obj_get_child(row, 0), LV_ALIGN_LEFT_MID, 12, 0);
+            for (int i = 0; i < 2; ++i) {
+                auto choice = button(row, kOnOff[i], 0, 0, 80, 34);
+                lv_obj_align(choice, LV_ALIGN_RIGHT_MID, i == 0 ? -100 : -12, 0);
+                lv_obj_set_style_radius(choice, 8, 0);
+                big(lv_obj_get_child(choice, 0));
+                lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(source * 2 + i)));
+                lv_obj_add_event_cb(choice, [](lv_event_t* e) {
+                    auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                    auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                    const int code = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
+                    if (self) self->SetMusicSourceEnabled(code / 2, code % 2 == 0);
+                }, LV_EVENT_CLICKED, this);
+                settings_source_buttons_[source][i] = choice;
+            }
+        }
+        ShowMusicSourceChoice();
+#endif
 #endif
     }
 
@@ -2352,12 +2698,16 @@ void LcdDisplay::SetupUI() {
 #endif
         char device_title[64];
         snprintf(device_title, sizeof(device_title), "%s · %s", kBoardModel,
-                 FnkExternalAmpSelected() ? Lang::Strings::UI_AMP_EXTERNAL_FULL : Lang::Strings::UI_AMP_INTERNAL_FULL);
+                 !FnkExternalAmpSelected() ? Lang::Strings::UI_AMP_INTERNAL_FULL
+                 : FnkExternalDacSelected() ? Lang::Strings::UI_EXT_OUTPUT_DAC_FULL
+                                            : Lang::Strings::UI_AMP_EXTERNAL_FULL);
         auto device = card(settings_pages_[3], 0, 76, device_title);
-        lv_obj_set_width(lv_obj_get_child(device, 0), 364);
+        lv_obj_set_width(lv_obj_get_child(device, 0), card_w - 24);
         firmware_version_label_ = info_row(device, 32, Lang::Strings::UI_FIRMWARE);
         lv_label_set_text(firmware_version_label_, esp_app_get_description()->version);
         settings_memory_label_ = info_row(device, 52, Lang::Strings::UI_MEMORY);
+        // Portrait: free memory on the first line, the minimum on the second.
+        if (s_portrait) lv_obj_set_height(device, 98);
 
         auto clock = card(settings_pages_[3], 80, 44, Lang::Strings::UI_CLOCK_CORRECTION);
         lv_obj_align(lv_obj_get_child(clock, 0), LV_ALIGN_LEFT_MID, 12, 0);
@@ -2393,31 +2743,37 @@ void LcdDisplay::SetupUI() {
         style_control(ota_update_button_, 96, 32);
         place(ota_update_button_, update, LV_ALIGN_RIGHT_MID, -12, 0);
         if (ota_update_button_label_) big(ota_update_button_label_);
+        if (s_portrait) {
+            // The status on a row of its own, the buttons under it.
+            lv_obj_set_height(update, 84);
+            if (ota_update_version_label_) {
+                lv_obj_set_width(ota_update_version_label_, card_w - 24);
+                lv_obj_align(ota_update_version_label_, LV_ALIGN_TOP_LEFT, 12, 10);
+            }
+            if (ota_check_button_) lv_obj_align(ota_check_button_, LV_ALIGN_BOTTOM_RIGHT, -116, -8);
+            if (ota_update_button_) lv_obj_align(ota_update_button_, LV_ALIGN_BOTTOM_RIGHT, -12, -8);
+        }
 
         // Interface language: another language is another build.
         lv_obj_add_flag(settings_pages_[3], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_scroll_dir(settings_pages_[3], LV_DIR_VER);
         lv_obj_set_scrollbar_mode(settings_pages_[3], LV_SCROLLBAR_MODE_AUTO);
         auto language = card(settings_pages_[3], 240, 76, Lang::Strings::UI_LANGUAGE);
-        for (int i = 0; i < 2; ++i) {
-            auto choice = button(language, i == 0 ? Lang::Strings::UI_LANGUAGE_NAME_RU : Lang::Strings::UI_LANGUAGE_NAME_EN,
-                                 0, 0, 110, 34);
-            lv_obj_align(choice, LV_ALIGN_TOP_RIGHT, i == 0 ? -130 : -12, 4);
-            lv_obj_set_style_radius(choice, 8, 0);
-            big(lv_obj_get_child(choice, 0));
-            lv_obj_set_user_data(choice, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
-            lv_obj_add_event_cb(choice, [](lv_event_t* e) {
-                auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
-                auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
-                const int index = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
-                if (self) self->SelectLanguage(index);
-            }, LV_EVENT_CLICKED, this);
-            settings_language_buttons_[i] = choice;
-        }
-        settings_language_status_ = label(language, "", 12, 46, 364, kMuted);
+        // One button with the current language and an arrow; the list of
+        // languages opens upwards, over the cards above.
+        settings_language_button_ = MakeChoiceButton(language, 176);
+        lv_obj_align(settings_language_button_, LV_ALIGN_TOP_RIGHT, -12, 4);
+        lv_obj_add_event_cb(settings_language_button_, [](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            if (self) self->ToggleLanguagePopup();
+        }, LV_EVENT_CLICKED, this);
+        settings_language_status_ = label(language, "", 12, 46, card_w - 24, kMuted);
         big(settings_language_status_);
         lv_label_set_long_mode(settings_language_status_, LV_LABEL_LONG_DOT);
         RefreshLanguageChoice();
+    }
+    if (s_portrait) {
+        for (int i = 0; i < 4; ++i) RestackCardsForPortrait(settings_pages_[i]);
     }
     // The emptied Quick Settings rows are no longer needed.
     for (lv_obj_t** row : {&qs_bright_row_, &qs_auto_row_, &qs_time_row_, &qs_ha_row_, &ota_update_row_}) {
@@ -2430,15 +2786,21 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(settings_root_, LV_OBJ_FLAG_HIDDEN);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
     CreateScreensaver();
+    SelectScreensaver(saver_style_);  // marks the chosen button
 #endif
-    ai_view_ = panel(screen, 66, 38, 408, 276, kBg);
+    // Portrait: weather and player side by side on top, the face under them.
+    ai_view_ = s_portrait ? panel(screen, 0, 38, 320, 388 - s_cut, kBg) : panel(screen, 66, 38, 408, 276, kBg);
     lv_obj_set_style_border_width(ai_view_, 0, 0);
-    auto ai_center = panel(ai_view_, 0, 0, 258, 276, lv_color_black());
+    auto ai_center = s_portrait ? panel(ai_view_, 0, 134, 320, 254 - s_cut, lv_color_black())
+                                : panel(ai_view_, 0, 0, 258, 276, lv_color_black());
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    ai_center_ = ai_center;
+#endif
     lv_obj_set_style_border_width(ai_center, 2, 0);
     lv_obj_set_style_border_color(ai_center, kPanel2, 0);
     lv_obj_set_parent(emoji_box_, ai_center);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-    lv_obj_set_size(emoji_box_, 240, 240);
+    lv_obj_set_size(emoji_box_, FaceBox(), FaceBox());
 #else
     lv_obj_set_size(emoji_box_, 240, 120);
 #endif
@@ -2450,7 +2812,7 @@ void LcdDisplay::SetupUI() {
     // avatar is reparented into ai_center.
     if (anime_face_.IsInitialized()) {
         anime_face_touch_ = lv_obj_create(ai_center);
-        lv_obj_set_size(anime_face_touch_, 240, 240);
+        lv_obj_set_size(anime_face_touch_, FaceBox(), FaceBox());
         lv_obj_center(anime_face_touch_);
         lv_obj_set_style_bg_opa(anime_face_touch_, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(anime_face_touch_, 0, 0);
@@ -2487,6 +2849,12 @@ void LcdDisplay::SetupUI() {
     DisableScroll(bottom_bar_);
     lv_obj_set_width(chat_message_label_, 238);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    if (s_portrait) {
+        // Over the lower edge of the face, nearly the width of the screen.
+        lv_obj_set_width(bottom_bar_, 300);
+        lv_obj_set_width(chat_message_label_, 290);
+        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -6);
+    }
     lv_obj_set_height(chat_message_label_, 26);
     lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
 #else
@@ -2495,10 +2863,12 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_font(chat_message_label_, &font_noto_sans_radio_16_4, 0);
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
     lv_obj_set_style_text_color(chat_message_label_, lv_color_white(), 0);
+    ApplyAiPanelColours();  // a start in the light mode
 #else
     lv_obj_set_style_text_color(chat_message_label_, kText, 0);
 #endif
-    auto weather = panel(ai_view_, 264, 0, 144, 276, kPanel2);
+    auto weather = s_portrait ? panel(ai_view_, 0, 0, 320, 130, kPanel2) : panel(ai_view_, 264, 0, 144, 276, kPanel2);
+    weather_card_ = weather;
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
     auto weather_label = [&](const char* text, int x, int y, int w, lv_color_t color) {
         auto object = label(weather, text, x, y, w, color);
@@ -2507,7 +2877,10 @@ void LcdDisplay::SetupUI() {
     };
     const auto weather_location = WeatherService::GetInstance().GetLocation();
     weather_city_label_ = weather_label(weather_location.name.c_str(), 8, 5, 128, kText);
+    // A long city name runs along one line instead of wrapping over the icon.
+    lv_label_set_long_mode(weather_city_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     // The date is shown in the status bar; the widget keeps only the city.
+    // FNK0104B in portrait: no room there, the date is over the city.
     weather_date_label_ = weather_label("--.--.----", 8, 25, 128, kMuted);
     lv_obj_add_flag(weather_date_label_, LV_OBJ_FLAG_HIDDEN);
     weather_icon_ = lv_obj_create(weather);
@@ -2521,49 +2894,106 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_font(weather_temperature_label_, &font_noto_sans_basic_30_4, 0);
     weather_description_label_ = weather_label(Lang::Strings::UI_WEATHER_LOADING, 8, 84, 128, kText);
     lv_label_set_long_mode(weather_description_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    weather_wind_label_ = weather_label("", 8, 104, 100, kMuted);
-    // "Server unavailable" is longer than the line: it scrolls, and the forecast below stays clear.
-    lv_label_set_long_mode(weather_wind_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_width(weather_wind_label_, LV_SIZE_CONTENT);
-    // Wind arrow (where the wind blows to), rotated to the direction.
-    weather_wind_arrow_ = lv_label_create(weather);
-    lv_label_set_text(weather_wind_arrow_, MATERIAL_SYMBOLS_ARROW_UPWARD);
-    lv_obj_set_style_text_font(weather_wind_arrow_, &BUILTIN_ICON_FONT, 0);
-    lv_obj_set_style_text_color(weather_wind_arrow_, kMuted, 0);
-    lv_obj_set_style_transform_pivot_x(weather_wind_arrow_, lv_pct(50), 0);
-    lv_obj_set_style_transform_pivot_y(weather_wind_arrow_, lv_pct(50), 0);
-    lv_obj_add_flag(weather_wind_arrow_, LV_OBJ_FLAG_HIDDEN);
-    for (int i = 0; i < 2; ++i) {
-        const int x = 5 + i * 68;
-        auto card = panel(weather, x, 126, 65, 108, kCard);
-        weather_forecast_day_labels_[i] = weather_label("", x + 2, 129, 61, kMuted);
-        lv_obj_set_style_text_align(weather_forecast_day_labels_[i], LV_TEXT_ALIGN_CENTER, 0);
-        weather_forecast_icons_[i] = lv_obj_create(weather);
-        lv_obj_set_pos(weather_forecast_icons_[i], x + 18, 152);
-        lv_obj_set_size(weather_forecast_icons_[i], 30, 30);
-        lv_obj_set_style_bg_opa(weather_forecast_icons_[i], LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(weather_forecast_icons_[i], 0, 0);
-        lv_obj_set_style_pad_all(weather_forecast_icons_[i], 0, 0);
-        DisableScroll(weather_forecast_icons_[i]);
-        weather_forecast_temp_labels_[i] = weather_label("-- / --", x + 2, 188, 61, kText);
-        lv_obj_set_style_text_font(weather_forecast_temp_labels_[i], LV_FONT_DEFAULT, 0);
-        lv_label_set_long_mode(weather_forecast_temp_labels_[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(weather_forecast_temp_labels_[i], LV_TEXT_ALIGN_CENTER, 0);
-        weather_forecast_rain_labels_[i] = weather_label("--%", x + 2, 211, 61, kMuted);
-        // Cyrillic face: "мм" (the default Montserrat has Latin only).
-        lv_obj_set_style_text_font(weather_forecast_rain_labels_[i], &font_noto_sans_radio_16_4, 0);
-        lv_label_set_long_mode(weather_forecast_rain_labels_[i], LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_align(weather_forecast_rain_labels_[i], LV_TEXT_ALIGN_CENTER, 0);
-        (void)card;
+    // The city and the sky are centred; UpdateWeatherUI() centres the icon
+    // and the temperature as a group between them.
+    {
+        const int32_t centred_w = s_portrait ? 144 : 128;
+        lv_obj_set_width(weather_city_label_, centred_w);
+        lv_obj_set_style_text_align(weather_city_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(weather_description_label_, centred_w);
+        lv_obj_set_style_text_align(weather_description_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(weather_temperature_label_, LV_SIZE_CONTENT);
+        if (s_short) {
+            lv_obj_remove_flag(weather_date_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_width(weather_date_label_, centred_w);
+            lv_obj_set_style_text_align(weather_date_label_, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_pos(weather_date_label_, 8, 5);
+            lv_obj_set_pos(weather_city_label_, 8, 25);
+            lv_obj_set_pos(weather_icon_, 6, 44);
+            lv_obj_set_pos(weather_temperature_label_, 66, 53);
+            lv_obj_set_pos(weather_description_label_, 8, 102);
+        }
     }
-    weather_updated_label_ = weather_label("No weather data", 6, 250, 101, kMuted);
-    lv_obj_align(weather_updated_label_, LV_ALIGN_BOTTOM_LEFT, 6, -2);  // a second line goes upwards
-    weather_refresh_button_ = button(weather, MATERIAL_SYMBOLS_REFRESH, 108, 238, 32, 32);
-    lv_obj_set_style_text_font(lv_obj_get_child(weather_refresh_button_, 0), &BUILTIN_ICON_FONT, 0);
-    lv_obj_add_event_cb(weather_refresh_button_, [](lv_event_t* event) {
-        auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(event));
-        if (WeatherService::GetInstance().Refresh("manual")) self->UpdateWeatherUI();
+    // The top of the card (city, icon, temperature, sky) opens the detailed
+    // weather page. A transparent layer over it takes the tap: the icon is
+    // drawn from clickable shapes.
+    auto weather_open_area = lv_obj_create(weather);
+    lv_obj_set_pos(weather_open_area, 0, 0);
+    lv_obj_set_size(weather_open_area, s_portrait ? 160 : 144, s_portrait ? 130 : 136);
+    lv_obj_set_style_bg_opa(weather_open_area, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(weather_open_area, 0, 0);
+    lv_obj_set_style_pad_all(weather_open_area, 0, 0);
+    DisableScroll(weather_open_area);
+    lv_obj_add_flag(weather_open_area, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(weather_open_area, [](lv_event_t* event) {
+        static_cast<LcdDisplay*>(lv_event_get_user_data(event))->OpenWeatherPage();
     }, LV_EVENT_CLICKED, this);
+
+    // Mini player: what plays and from where, with the player's own
+    // previous / play-pause / next (the buttons forward to the player page).
+    // Weather and player share the card height equally (0..136, 140..272).
+    // Portrait: to the right of the weather.
+    auto mini = s_portrait ? panel(weather, 164, 4, 152, 122, kCard) : panel(weather, 5, 140, 134, 132, kCard);
+    // A tap on the player (not on its buttons) opens the playing source's list.
+    lv_obj_add_flag(mini, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(mini, [](lv_event_t* event) {
+        static_cast<LcdDisplay*>(lv_event_get_user_data(event))->OpenActiveSourceList();
+    }, LV_EVENT_CLICKED, this);
+    mini_status_label_ = weather_label(Lang::Strings::UI_NOTHING_PLAYING, 0, 0, 118, kAccent);
+    lv_obj_set_parent(mini_status_label_, mini);
+    lv_obj_set_pos(mini_status_label_, 8, 6);
+    mini_source_label_ = weather_label("", 0, 0, 118, kText);
+    lv_obj_set_parent(mini_source_label_, mini);
+    lv_obj_set_pos(mini_source_label_, 8, 27);
+    mini_title_label_ = weather_label("", 0, 0, 118, kMuted);
+    lv_obj_set_parent(mini_title_label_, mini);
+    lv_obj_set_pos(mini_title_label_, 8, 49);
+    lv_obj_set_style_text_font(mini_title_label_, &font_noto_sans_radio_14_4, 0);
+    lv_label_set_long_mode(mini_title_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    static constexpr const char* kMiniIcons[3] = {MATERIAL_SYMBOLS_SKIP_PREVIOUS, MATERIAL_SYMBOLS_PLAY_ARROW,
+                                                  MATERIAL_SYMBOLS_SKIP_NEXT};
+    // Rounded rectangles like the player's own transport buttons: a larger
+    // accent play button between two smaller ones.
+    for (int index = 0; index < 3; ++index) {
+        const int width = index == 1 ? 46 : 36;
+        const int height = index == 1 ? 42 : 34;
+        const int centre_x = (s_portrait ? 76 : 67) + (index - 1) * 44;
+        auto round = MakeButton(mini, kMiniIcons[index], width, height, index == 1 ? kAccent : kPanel2);
+        lv_obj_set_pos(round, centre_x - width / 2, (s_portrait ? 94 : 100) - height / 2);
+        lv_obj_set_style_pad_all(round, 0, 0);
+        lv_obj_set_style_bg_opa(round, LV_OPA_COVER, 0);
+        lv_obj_set_ext_click_area(round, 4);
+        auto glyph = lv_obj_get_child(round, 0);
+        lv_obj_set_style_text_font(glyph, &BUILTIN_ICON_FONT, 0);
+        lv_obj_set_style_text_color(glyph, index == 1 ? kOnAccent : kText, 0);
+        lv_obj_set_user_data(round, reinterpret_cast<void*>(static_cast<intptr_t>(index)));
+        lv_obj_add_event_cb(round, [](lv_event_t* event) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(event));
+            const auto which =
+                reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(event)));
+            lv_obj_t* target = which == 0   ? self->media_prev_button_
+                               : which == 1 ? self->media_play_button_
+                                            : self->media_next_button_;
+            if (target == nullptr || lv_obj_has_state(target, LV_STATE_DISABLED)) return;
+            // Something plays or is paused: act on exactly that, whatever tab
+            // the player page shows. Otherwise do what the player page would.
+            auto& radio = InternetRadioPlayer::GetInstance();
+            auto& sd = SdMusicPlayer::GetInstance();
+            auto& media = MediaPlayer::GetInstance();
+            RadioStationInfo parked;
+            if (radio.IsPlaying() || radio.IsPaused() || sd.IsPlaying() || sd.IsPaused() ||
+                media.GetRadioStationPausedForVoice(parked) || media.GetRadioStationPausedByUser(parked)) {
+                if (which == 0) media.Prev();
+                else if (which == 1) media.TogglePlayPause();
+                else media.Next();
+                return;
+            }
+            lv_obj_send_event(target, LV_EVENT_CLICKED, nullptr);
+            self->UpdateServiceIndicators();
+            self->UpdateMiniPlayer();
+        }, LV_EVENT_CLICKED, this);
+        mini_buttons_[index] = round;
+    }
     WeatherService::GetInstance().Initialize();
     WeatherService::GetInstance().SetLocationChangedCallback([this]() {
         // The callback may run on the application/worker task. LVGL objects
@@ -2581,14 +3011,16 @@ void LcdDisplay::SetupUI() {
     LogUiMemory("UI_MEM_AFTER_AI_VIEW");
 
     LogUiMemory("UI_MEM_BEFORE_MEDIA_PAGE");
-    auto media_root = panel(screen, 66, 38, 408, 276, kBg);
+    // Portrait: the player on top, the list under it.
+    auto media_root = s_portrait ? panel(screen, 0, 38, 320, 388 - s_cut, kBg) : panel(screen, 66, 38, 408, 276, kBg);
     lv_obj_set_style_border_width(media_root, 0, 0);
     lv_obj_set_style_bg_opa(media_root, LV_OPA_TRANSP, 0);  // no common backing: two separate panels
     panel_player_ = media_root;
     radio_view_ = media_root;
     // Player 218 px, list 184 px: the list rows carry two text lines.
-    auto media_center = panel(media_root, 0, 0, 218, 276, kPanel);
-    auto media_right = panel(media_root, 220, 0, 188, 276, kPanel2);
+    auto media_center = s_portrait ? panel(media_root, 0, 0, 320, 162, kPanel) : panel(media_root, 0, 0, 218, 276, kPanel);
+    auto media_right = s_portrait ? panel(media_root, 0, 164, 320, 224 - s_cut, kPanel2)
+                                  : panel(media_root, 220, 0, 188, 276, kPanel2);
     // Square for the cover art or the spectrum; a tap switches the two.
     media_art_ = panel(media_center, 8, 8, 88, 88, kCard);
     lv_obj_set_style_radius(media_art_, 10, 0);
@@ -2695,7 +3127,7 @@ void LcdDisplay::SetupUI() {
         auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
         if (!d) return;
 #if CONFIG_FNK_AUDIUS_MUSIC
-        if (d->audius_center_) { AudiusMusic::GetInstance().ToggleShuffle(); d->UpdateServiceIndicators(); return; }
+        if (d->audius_center_ && d->center_list_) { d->center_list_->ToggleShuffle(); d->UpdateServiceIndicators(); return; }
 #endif
         auto& sd = SdMusicPlayer::GetInstance();
         sd.SetShuffleEnabled(!sd.IsShuffleEnabled());
@@ -2726,8 +3158,14 @@ void LcdDisplay::SetupUI() {
                                               : RadioStorage::GetInstance().ContainsFavoriteUuid(uuid);
             const std::string result = was_favorite ? RadioStorage::GetInstance().RemoveFavoriteUuid(uuid)
                                                     : browser.AddFavoriteStation(uuid);
-            if (display && (result == "Station removed from favorites" ||
-                            result == "Station added to favorites")) {
+            // "Already in favorites" and "not found": the file already has the state asked for, the star shows it.
+            const bool reached = was_favorite ? (result == "Station removed from favorites" ||
+                                                 result == "Favorite station not found")
+                                              : (result == "Station added to favorites" ||
+                                                 result == "Station is already in favorites");
+            if (reached) ESP_LOGI(TAG, "RADIO_STAR uuid=%s result=%s", uuid.c_str(), result.c_str());
+            else ESP_LOGW(TAG, "RADIO_STAR_FAILED uuid=%s result=%s", uuid.c_str(), result.c_str());
+            if (display && reached) {
                 display->SetStationFavoriteCache(uuid, !was_favorite);
                 // FAT mtime has 2 s resolution: do not rely on the stamp alone.
                 display->radio_visible_valid_ = false;
@@ -2745,7 +3183,7 @@ void LcdDisplay::SetupUI() {
         auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
         if (!d) return;
 #if CONFIG_FNK_AUDIUS_MUSIC
-        if (d->audius_center_) { AudiusMusic::GetInstance().ToggleRepeat(); d->UpdateServiceIndicators(); return; }
+        if (d->audius_center_ && d->center_list_) { d->center_list_->ToggleRepeat(); d->UpdateServiceIndicators(); return; }
 #endif
         SdMusicPlayer::GetInstance().ToggleRepeat();
         d->UpdateServiceIndicators();
@@ -2765,7 +3203,7 @@ void LcdDisplay::SetupUI() {
             RadioStationInfo parked;
             auto& media = MediaPlayer::GetInstance();
             if (media.GetRadioStationPausedForVoice(parked) || media.GetRadioStationPausedByUser(parked)) media.Prev();
-            else AudiusMusic::GetInstance().Skip(-1);
+            else if (d->center_list_) d->center_list_->Skip(-1);
             return;
         }
 #endif
@@ -2792,12 +3230,12 @@ void LcdDisplay::SetupUI() {
             RadioStationInfo parked;
             auto& media = MediaPlayer::GetInstance();
             if ((media.GetRadioStationPausedForVoice(parked) || media.GetRadioStationPausedByUser(parked)) &&
-                AudiusMusic::IsAudiusTrack(parked)) {
-                media.TogglePlayPause();  // not the card: the paused Audius track goes on
+                AudiusMusic::ForTrack(parked) != nullptr) {
+                media.TogglePlayPause();  // not the card: the paused Audius or Bandcamp track goes on
                 return;
             }
-            if (display->audius_center_) {
-                AudiusMusic::GetInstance().PlayCurrent();
+            if (display->audius_center_ && display->center_list_) {
+                display->center_list_->PlayCurrent();
                 return;
             }
         }
@@ -2837,7 +3275,7 @@ void LcdDisplay::SetupUI() {
             RadioStationInfo parked;
             auto& media = MediaPlayer::GetInstance();
             if (media.GetRadioStationPausedForVoice(parked) || media.GetRadioStationPausedByUser(parked)) media.Next();
-            else AudiusMusic::GetInstance().Skip(1);
+            else if (d->center_list_) d->center_list_->Skip(1);
             return;
         }
 #endif
@@ -2855,21 +3293,49 @@ void LcdDisplay::SetupUI() {
         lv_obj_set_style_text_font(lv_obj_get_child(control, 0), &font_material_symbols_30_4, 0);
     }
     lv_obj_set_style_text_font(lv_obj_get_child(media_shuffle_button_, 0), &font_material_symbols_shuffle_20_4, 0);
+    if (s_portrait) {
+        // Beside the cover: the source, two title lines and the progress
+        // (or the radio buffer), no lower than the cover. Under it one row:
+        // favourite or shuffle, previous, play, next, stop or repeat (see
+        // LayoutMediaSecondaryRow).
+        lv_obj_set_width(media_header_label_, 208);
+        lv_obj_set_width(media_title_label_, 208);
+        lv_obj_set_pos(media_title_label_, 104, s_short ? 24 : 22);
+        lv_obj_set_height(media_title_label_, s_short ? 43 : 36);  // two lines of the board's font
+        lv_obj_set_pos(media_time_left_, 104, 76);
+        lv_obj_set_pos(media_time_right_, 268, 76);
+        lv_obj_set_pos(media_seek_, 150, 82);
+        lv_obj_set_width(media_seek_, 116);
+        lv_obj_set_pos(media_prev, 79, 112);
+        lv_obj_set_pos(media_play, 133, 106);
+        lv_obj_set_pos(media_next, 193, 112);
+    }
     media_list_title_label_ = label(media_right, Lang::Strings::UI_RADIO, 10, 12, 130, kText);
     lv_obj_set_style_text_font(media_list_title_label_, &font_noto_sans_radio_16_4, 0);
-    // Radio list filter: all stations / favorites only.
-    radio_favorites_button_ = button(media_right, "☆", 148, 6, 34, 30);
-    lv_obj_set_style_text_font(lv_obj_get_child(radio_favorites_button_, 0), &font_noto_sans_symbols_star_20_4, 0);
-    lv_obj_set_style_radius(radio_favorites_button_, 8, 0);
-    lv_obj_add_event_cb(radio_favorites_button_, [](lv_event_t* e) {
-        auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
-        if (!d) return;
-        d->radio_favorites_only_ = !d->radio_favorites_only_;
-        d->radio_page_ = 0;
-        d->RefreshRadioCatalogPage();
-    }, LV_EVENT_CLICKED, this);
+    // Radio list tabs: all stations / my stations (added on the web portal) / favorites (both lists together).
+    {
+        const char* const captions[3] = {Lang::Strings::UI_RADIO_TAB_ALL, Lang::Strings::UI_RADIO_TAB_MINE, "★"};
+        const int xs[3] = {6, 64, 122};
+        const int widths[3] = {56, 56, 50};
+        for (int tab = 0; tab < 3; ++tab) {
+            radio_tab_buttons_[tab] = button(media_right, captions[tab], xs[tab], 6, widths[tab], 30);
+            auto* caption = lv_obj_get_child(radio_tab_buttons_[tab], 0);
+            lv_obj_set_style_text_font(caption, tab == 2 ? &font_noto_sans_symbols_star_20_4 : &font_noto_sans_radio_14_4, 0);
+            lv_obj_set_style_radius(radio_tab_buttons_[tab], 8, 0);
+            lv_obj_add_event_cb(radio_tab_buttons_[tab], [](lv_event_t* e) {
+                auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                if (!d) return;
+                auto* target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                for (int t = 0; t < 3; ++t) {
+                    if (d->radio_tab_buttons_[t] == target) d->radio_tab_ = t;
+                }
+                d->radio_page_ = 0;
+                d->RefreshRadioCatalogPage();
+            }, LV_EVENT_CLICKED, this);
+        }
+    }
     radio_list_panel_ = lv_obj_create(media_right);
-    lv_obj_set_size(radio_list_panel_, 178, 190);
+    lv_obj_set_size(radio_list_panel_, 178 + s_list_dx, ListHeight());
     lv_obj_set_pos(radio_list_panel_, 6, 40);
     lv_obj_set_style_bg_opa(radio_list_panel_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(radio_list_panel_, 0, 0);
@@ -2881,12 +3347,20 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_bg_color(radio_list_panel_, kAccent, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(radio_list_panel_, LV_OPA_70, LV_PART_SCROLLBAR);
     media_list_side_ = media_right;
-    radio_page_label_ = label(media_right, "1 / 1", 62, 246, 64, kText);
+    radio_page_label_ = label(media_right, "1 / 1", 62 + s_list_dx / 2, 246 + s_list_dh, 64, kText);
     lv_obj_set_style_text_align(radio_page_label_, LV_TEXT_ALIGN_CENTER, 0);
-    auto prev_page = button(media_right, "<", 6, 238, 32, 32);
-    auto next_page = button(media_right, ">", 150, 238, 32, 32);
+    auto prev_page = button(media_right, "<", 6, 238 + s_list_dh, 32, 32);
+    auto next_page = button(media_right, ">", 150 + s_list_dx, 238 + s_list_dh, 32, 32);
     lv_obj_add_event_cb(prev_page, [](lv_event_t* e) { auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e)); if (d) { int& page = d->media_browser_mode_ == MediaBrowserMode::Radio ? d->radio_page_ : d->player_page_; if (page > 0) --page; d->RefreshRadioCatalogPage(); } }, LV_EVENT_CLICKED, this);
     lv_obj_add_event_cb(next_page, [](lv_event_t* e) { auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e)); if (d) { if (d->media_browser_mode_ == MediaBrowserMode::Radio) ++d->radio_page_; else ++d->player_page_; d->RefreshRadioCatalogPage(); } }, LV_EVENT_CLICKED, this);
+    if (s_short) {
+        // The pager to the right of the tabs: the list gets its row.
+        lv_obj_set_pos(prev_page, 180, 6);
+        lv_obj_set_size(prev_page, 32, 30);
+        lv_obj_set_pos(radio_page_label_, 214, 12);
+        lv_obj_set_pos(next_page, 282, 6);
+        lv_obj_set_size(next_page, 32, 30);
+    }
     media_prev_page_button_ = prev_page;
     media_next_page_button_ = next_page;
 #if CONFIG_FNK_AUDIUS_MUSIC
@@ -2902,7 +3376,15 @@ void LcdDisplay::SetupUI() {
         self->UpdateAnimeFaceRuntimeState();
 #endif
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+        if (!self->saver_active_) self->UpdateMiniPlayer();
+        self->UpdateExtraUi();
         const auto state = Application::GetInstance().GetDeviceState();
+        // A conversation needs the face: the weather page steps aside when one
+        // starts. A page opened during the conversation stays.
+        const bool talking = state == kDeviceStateListening || state == kDeviceStateSpeaking ||
+                             state == kDeviceStateConnecting;
+        if (talking && !self->was_talking_) self->CloseWeatherPage();
+        self->was_talking_ = talking;
         const bool location_update_pending =
             self->weather_location_update_pending_.load(std::memory_order_acquire);
         if (location_update_pending && state != kDeviceStateIdle) {
@@ -2915,6 +3397,7 @@ void LcdDisplay::SetupUI() {
         }
         WeatherService::GetInstance().Tick();
         self->UpdateWeatherUI();
+        self->UpdateThemeMode(false);
 #endif
     }, 250, this);
     LogUiMemory("UI_MEM_AFTER_SERVICE_TIMER");
@@ -2988,29 +3471,42 @@ void LcdDisplay::UpdateWeatherUI() {
     weather_generation_ = data.generation;
     weather_time_valid_ = time_valid;
     weather_date_day_key_ = day_key;
-    if (weather_refresh_button_) {
-        if (data.request_active)
-            lv_obj_add_state(weather_refresh_button_, LV_STATE_DISABLED);
-        else
-            lv_obj_remove_state(weather_refresh_button_, LV_STATE_DISABLED);
+    // The detailed page follows the same generation (new data, theme change).
+    if (weather_page_) FillWeatherPage();
+    // The icon and the temperature centred as a group over the weather area
+    // (portrait: the left half of the card; landscape: the whole card), after
+    // the temperature text is set. Panel pixels: lv_obj_set_x is not scaled
+    // on FNK0104B.
+    auto centre_group = [this]() {
+        lv_obj_t* card = lv_obj_get_parent(weather_icon_);
+        lv_obj_update_layout(card);
+        const int32_t area_w = lv_obj_get_width(card) / (s_portrait ? 2 : 1);
+        const int32_t icon_w = lv_obj_get_width(weather_icon_);
+        const int32_t gap = 2;
+        const int32_t group_w = icon_w + gap + lv_obj_get_width(weather_temperature_label_);
+        const int32_t x = std::max<int32_t>(0, (area_w - group_w) / 2);
+        lv_obj_set_x(weather_icon_, x);
+        lv_obj_set_x(weather_temperature_label_, x + icon_w + gap);
+    };
+    char text[48];
+    if (time_valid || data.valid) {
+        WeatherService::FormatDate(time_valid ? now : data.last_successful_update, text, sizeof(text));
+        lv_label_set_text(weather_date_label_, text);
     }
     if (!data.valid) {
         lv_label_set_text(weather_temperature_label_, "--°");
+        centre_group();
         lv_label_set_text(weather_description_label_,
-                          data.request_active ? Lang::Strings::UI_WEATHER_LOADING : Lang::Strings::UI_NO_DATA);
-        lv_label_set_text(weather_wind_label_,
-                          data.last_request_failed ? Lang::Strings::UI_SERVER_UNAVAILABLE : "");
-        lv_label_set_text(weather_updated_label_,
-                          data.request_active ? Lang::Strings::UI_UPDATING : Lang::Strings::UI_NOT_UPDATED);
+                          data.request_active      ? Lang::Strings::UI_WEATHER_LOADING
+                          : data.last_request_failed ? Lang::Strings::UI_SERVER_UNAVAILABLE
+                                                     : Lang::Strings::UI_NO_DATA);
         ESP_LOGI(TAG, "WEATHER_UI_UPDATE valid=0 stale=0");
         return;
     }
-    char text[48];
-    WeatherService::FormatDate(time_valid ? now : data.last_successful_update, text, sizeof(text));
-    lv_label_set_text(weather_date_label_, text);
     // Whole degrees as an integer: "%.0f" would write -0.4 as "-0".
     snprintf(text, sizeof(text), "%ld°", std::lround(data.current.temperature));
     lv_label_set_text(weather_temperature_label_, text);
+    centre_group();
     // Every weather provider failed on the last refresh: keep the cached values
     // but say so instead of the condition text.
     const bool servers_unavailable = !data.refresh_deferred && data.last_request_failed;
@@ -3018,31 +3514,272 @@ void LcdDisplay::UpdateWeatherUI() {
                       servers_unavailable ? Lang::Strings::UI_SERVER_UNAVAILABLE
                                           : WeatherService::DescriptionForCode(data.current.weather_code,
                                                                                data.current.is_day));
-    snprintf(text, sizeof(text), Lang::Strings::UI_WIND_SPEED_FORMAT, data.current.wind_speed);
-    lv_label_set_text(weather_wind_label_, text);
-    if (weather_wind_arrow_) {
-        // wind_direction is where the wind comes from; the arrow shows where
-        // it blows to.
-        lv_obj_update_layout(weather_wind_label_);
-        lv_obj_align_to(weather_wind_arrow_, weather_wind_label_, LV_ALIGN_OUT_RIGHT_MID, 4, 0);
-        lv_obj_set_style_transform_rotation(weather_wind_arrow_,
-                                            ((data.current.wind_direction + 180) % 360) * 10, 0);
-        lv_obj_remove_flag(weather_wind_arrow_, LV_OBJ_FLAG_HIDDEN);
-    }
     DrawWeatherIcon(weather_icon_, WeatherService::IconForCode(data.current.weather_code), true,
-                    !data.current.is_day);
-    for (int i = 0; i < 2; ++i) {
-        const auto& day = data.days[i + 1];
-        DrawWeatherIcon(weather_forecast_icons_[i], WeatherService::IconForCode(day.weather_code),
-                        false);
-        // The first format that fits the column: "-3° / -8°", "-3°/-8°",
-        // "-12/-18"; on FNK0104B a smaller font as the last step.
+                    !data.current.is_day, kPanel2, ui_theme::IsLight());
+    ESP_LOGI(TAG, "WEATHER_UI_UPDATE valid=1 stale=%d", data.stale || data.last_request_failed);
+}
+
+void LcdDisplay::OpenWeatherPage() {
+    if (weather_page_ || !ai_view_) return;
+    // Built on open and deleted on close: no memory and no work while closed.
+    // It takes the place of the AI view, which is hidden meanwhile: the face
+    // and the scrolling titles under the page would otherwise be redrawn on
+    // every frame together with the page and slow its scrolling.
+    weather_page_ = lv_obj_create(lv_obj_get_parent(ai_view_));
+    // Where the AI view is.
+    if (s_portrait) {
+        lv_obj_set_pos(weather_page_, 0, 38);
+        lv_obj_set_size(weather_page_, 320, 388 - s_cut);
+    } else {
+        lv_obj_set_pos(weather_page_, 66, 38);
+        lv_obj_set_size(weather_page_, 408, 276);
+    }
+    lv_obj_set_style_radius(weather_page_, 14, 0);
+    lv_obj_set_style_bg_color(weather_page_, kPanel2, 0);
+    lv_obj_set_style_bg_opa(weather_page_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(weather_page_, 0, 0);
+    lv_obj_set_style_pad_all(weather_page_, 0, 0);
+    lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_CLICKABLE);  // taps stay on the page
+    DisableScroll(weather_page_);
+    lv_obj_add_flag(ai_view_, LV_OBJ_FLAG_HIDDEN);
+    if (anime_face_timer_) lv_timer_pause(anime_face_timer_);
+    FillWeatherPage();
+    ESP_LOGI(TAG, "WEATHER_PAGE_OPEN");
+}
+
+void LcdDisplay::CloseWeatherPage() {
+    if (!weather_page_) return;
+    lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_delete_async(weather_page_);  // it may be closed by one of its own buttons
+    weather_page_ = nullptr;
+    if (ai_view_ && current_tab_index_ == 0) lv_obj_remove_flag(ai_view_, LV_OBJ_FLAG_HIDDEN);
+    if (anime_face_timer_ && !saver_active_) lv_timer_resume(anime_face_timer_);
+    ESP_LOGI(TAG, "WEATHER_PAGE_CLOSE");
+}
+
+void LcdDisplay::FillWeatherPage() {
+    if (!weather_page_) return;
+    lv_obj_clean(weather_page_);
+    auto& service = WeatherService::GetInstance();
+    const auto data = service.GetSnapshot();
+    const auto details = service.GetDetails();
+    const auto location = service.GetLocation();
+    const bool light = ui_theme::IsLight();
+    auto text_label = [](lv_obj_t* parent, const char* text, int x, int y, int w, lv_color_t color,
+                         const lv_font_t* font) {
+        auto object = lv_label_create(parent);
+        lv_label_set_text(object, text);
+        lv_obj_set_pos(object, x, y);
+        lv_obj_set_width(object, w);
+        lv_label_set_long_mode(object, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(object, font, 0);
+        lv_obj_set_style_text_color(object, color, 0);
+        return object;
+    };
+    auto icon_box = [](lv_obj_t* parent, int x, int y, int side) {
+        auto object = lv_obj_create(parent);
+        lv_obj_set_pos(object, x, y);
+        lv_obj_set_size(object, side, side);
+        lv_obj_set_style_bg_opa(object, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(object, 0, 0);
+        lv_obj_set_style_pad_all(object, 0, 0);
+        DisableScroll(object);
+        return object;
+    };
+    auto round_button = [this](const char* glyph, int x, int y, int w) {
+        auto object = MakeButton(weather_page_, glyph, w, 32, kCard);
+        lv_obj_set_pos(object, x, y);
+        auto caption = lv_obj_get_child(object, 0);
+        lv_obj_set_style_text_font(caption, &BUILTIN_ICON_FONT, 0);
+        lv_obj_set_style_text_color(caption, kText, 0);
+        return object;
+    };
+    const lv_font_t* font16 = &font_noto_sans_radio_16_4;
+    const lv_font_t* font14 = &font_noto_sans_radio_14_4;
+    char text[64];
+    const int page_w = s_portrait ? 320 : 408;
+    const int page_h = s_portrait ? 388 - s_cut : 276;
+
+    // Scrolled body above a fixed bottom row.
+    auto body = lv_obj_create(weather_page_);
+    lv_obj_set_pos(body, 0, 0);
+    lv_obj_set_size(body, page_w, page_h - 38);
+    lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(body, 0, 0);
+    lv_obj_set_style_pad_all(body, 0, 0);
+    lv_obj_set_scroll_dir(body, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(body, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(body, kAccent, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(body, LV_OPA_70, LV_PART_SCROLLBAR);
+
+    auto city = text_label(body, location.name.c_str(), 12, 8, page_w - 24, kText, font16);
+    if (s_portrait) lv_obj_set_style_text_align(city, LV_TEXT_ALIGN_CENTER, 0);
+    // Portrait: the next free line under the centred header.
+    int header_y = 40;
+    if (data.valid && s_portrait) {
+        // Portrait: the city, the icon with the temperature and the sky
+        // centred one under the other.
+        snprintf(text, sizeof(text), "%ld°", std::lround(data.current.temperature));
+        int temp_w = TextWidth(text, &font_noto_sans_basic_30_4) + 4;
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+        temp_w = (temp_w * 4 + 2) / 3;  // panel pixels to canvas units
+#endif
+        const int group_x = std::max(0, (page_w - (58 + 6 + temp_w)) / 2);
+        DrawWeatherIcon(icon_box(body, group_x, 30, 58), WeatherService::IconForCode(data.current.weather_code), true,
+                        !data.current.is_day, kPanel2, light);
+        text_label(body, text, group_x + 64, 38, temp_w, kText, &font_noto_sans_basic_30_4);
+        auto sky = text_label(body,
+                              WeatherService::DescriptionForCode(data.current.weather_code, data.current.is_day),
+                              12, 90, page_w - 24, kText, font16);
+        lv_obj_set_style_text_align(sky, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(sky, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        header_y = 114;
+    } else if (data.valid) {
+        DrawWeatherIcon(icon_box(body, 10, 34, 58), WeatherService::IconForCode(data.current.weather_code), true,
+                        !data.current.is_day, kPanel2, light);
+        snprintf(text, sizeof(text), "%ld°", std::lround(data.current.temperature));
+        auto temperature = text_label(body, text, 76, 40, 150, kText, &font_noto_sans_basic_30_4);
+        (void)temperature;
+        auto sky = text_label(body,
+                              WeatherService::DescriptionForCode(data.current.weather_code, data.current.is_day),
+                              76, 78, 160, kText, font16);
+        lv_label_set_long_mode(sky, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    } else {
+        text_label(body, data.request_active ? Lang::Strings::UI_WEATHER_LOADING : Lang::Strings::UI_NO_DATA,
+                   12, 40, page_w - 24, kMuted, font16);
+        header_y = 66;
+    }
+
+    // Sunrise, sunset and the length of the day.
+    if (details.valid && details.sunrise_minute >= 0 && details.sunset_minute > details.sunrise_minute) {
+        snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_SUNRISE, details.sunrise_minute / 60,
+                 details.sunrise_minute % 60);
+        // Portrait: sunrise and sunset side by side under the sky, the day
+        // length centred under them.
+        const int sun_x = s_portrait ? 12 : 248;
+        const int sun_w = s_portrait ? (page_w - 24) / 2 : 152;
+        auto sunrise = text_label(body, text, sun_x, s_portrait ? header_y + 2 : 38, sun_w, kText, font14);
+        snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_SUNSET, details.sunset_minute / 60,
+                 details.sunset_minute % 60);
+        auto sunset = text_label(body, text, s_portrait ? sun_x + sun_w : sun_x, s_portrait ? header_y + 2 : 58, sun_w,
+                                 kText, font14);
+        const int daylight = details.sunset_minute - details.sunrise_minute;
+        snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_DAYLIGHT, daylight / 60, daylight % 60);
+        auto day_length = text_label(body, text, sun_x, s_portrait ? header_y + 22 : 78,
+                                     s_portrait ? page_w - 24 : sun_w, kMuted, font14);
+        if (s_portrait) header_y += 46;
+        if (s_portrait) {
+            lv_obj_set_style_text_align(sunrise, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_align(sunset, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_align(day_length, LV_TEXT_ALIGN_CENTER, 0);
+        }
+    }
+
+    // Current conditions: only the values the source gave, two columns.
+    // Each value stays on one line (a long one ends in "..."), so it never
+    // runs into the row below. Portrait: the pressure ("... mm Hg") is too
+    // long for a half-width column and gets a row of its own at the end.
+    int item = 0;
+    const int grid_y = s_portrait ? header_y + 6 : 108;
+    const int grid_step = s_portrait ? 24 : 22;
+    const int32_t item_h = lv_font_get_line_height(font14);
+    auto add_item = [&](const char* value, bool wide = false) {
+        if (wide && item % 2) ++item;
+        const int column = item % 2;
+        const int row = item / 2;
+        const int column_step = s_portrait ? 152 : 198;
+        auto object = text_label(body, value, 12 + column * column_step, grid_y + row * grid_step,
+                                 wide ? page_w - 24 : column_step - 8, kText, font14);
+        // Panel pixels (a style height): lv_obj_set_height is scaled on FNK0104B.
+        lv_obj_set_style_height(object, item_h, 0);
+        item += wide ? 2 : 1;
+    };
+    char pressure_text[64] = {};
+    if (data.valid) {
+        if (data.current.has_apparent_temperature) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_FEELS,
+                     std::lround(data.current.apparent_temperature));
+            add_item(text);
+        }
+        if (data.current.has_humidity) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_HUMIDITY,
+                     static_cast<unsigned>(data.current.humidity));
+            add_item(text);
+        }
+        char direction[8];
+        WeatherService::FormatWindDirection(data.current.wind_direction, direction, sizeof(direction));
+        snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_WIND, data.current.wind_speed, direction);
+        add_item(text);
+        if (details.valid && details.has_gusts) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_GUSTS, details.wind_gusts);
+            add_item(text);
+        }
+        if (details.valid && details.has_pressure) {
+            // Russian shows mm Hg, English hPa (UI_WEATHER_PRESSURE_MMHG "1"/"0").
+            const bool mmhg = Lang::Strings::UI_WEATHER_PRESSURE_MMHG[0] == '1';
+            const long value = std::lround(mmhg ? details.pressure_hpa * 0.750062f : details.pressure_hpa);
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_PRESSURE, value);
+            if (s_portrait) snprintf(pressure_text, sizeof(pressure_text), "%s", text);
+            else add_item(text);
+        }
+        if (details.valid && details.has_cloud_cover) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_CLOUDS,
+                     static_cast<unsigned>(details.cloud_cover));
+            add_item(text);
+        }
+        if (data.current.has_precipitation) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_PRECIP, data.current.precipitation_mm);
+            add_item(text);
+        }
+        if (details.valid && details.has_uv) {
+            snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_UV, details.uv_index_max);
+            add_item(text);
+        }
+    }
+
+    // Days: up to 7 from the last refresh, else the widget's 3.
+    const WeatherDay* days = details.valid && details.day_count > 0 ? details.days : data.days;
+    const int day_count = details.valid && details.day_count > 0 ? details.day_count : (data.valid ? data.day_count : 0);
+    if (pressure_text[0]) add_item(pressure_text, true);
+    const int days_y = grid_y + ((item + 1) / 2) * grid_step + 8;
+    static const char* const kDayNames[] = {Lang::Strings::UI_DAY_SHORT_SUN, Lang::Strings::UI_DAY_SHORT_MON,
+                                            Lang::Strings::UI_DAY_SHORT_TUE, Lang::Strings::UI_DAY_SHORT_WED,
+                                            Lang::Strings::UI_DAY_SHORT_THU, Lang::Strings::UI_DAY_SHORT_FRI,
+                                            Lang::Strings::UI_DAY_SHORT_SAT};
+    struct tm local_day{};
+    TimeOffset::ToLocalTime(time(nullptr), &local_day);
+    const bool time_valid = time(nullptr) >= 1704067200;
+    // Portrait: two rows of four.
+    const int per_row = s_portrait ? 4 : 7;
+    const int day_w = s_portrait ? 72 : 54;
+    const int day_step = day_w + 2 + (s_portrait ? 4 : 0);
+    // A short forecast (Yandex: two days) is centred.
+    const int days_x = (s_portrait ? 8 : 9) + std::max(0, per_row - day_count) * day_step / 2;
+    for (int i = 0; i < day_count; ++i) {
+        const auto& day = days[i];
+        const int x = days_x + (i % per_row) * day_step;
+        auto card = lv_obj_create(body);
+        lv_obj_set_pos(card, x, days_y + (i / per_row) * 102);
+        lv_obj_set_size(card, day_w, 96);
+        lv_obj_set_style_radius(card, 10, 0);
+        lv_obj_set_style_bg_color(card, kCard, 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 0, 0);
+        lv_obj_set_style_pad_all(card, 0, 0);
+        DisableScroll(card);
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);  // drags scroll the body
+        auto name = text_label(card, time_valid ? kDayNames[(local_day.tm_wday + i) % 7] : "", 0, 3, day_w,
+                               i == 0 ? kAccent : kMuted, font14);
+        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
+        DrawWeatherIcon(icon_box(card, (day_w - 30) / 2, 22, 30), WeatherService::IconForCode(day.weather_code), false, false,
+                        kCard, light);
         {
             const int low = static_cast<int>(std::lround(day.temp_min));
             const int high = static_cast<int>(std::lround(day.temp_max));
-            const int32_t column = PanelWidth(61);
+            const int32_t column = PanelWidth(day_w - 2);
             const lv_font_t* font = LV_FONT_DEFAULT;
-            static constexpr const char* kFormats[] = {"%d° / %d°", "%d°/%d°", "%d/%d"};
+            static constexpr const char* kFormats[] = {"%d°/%d°", "%d/%d"};
             for (const char* format : kFormats) {
                 snprintf(text, sizeof(text), format, low, high);
                 if (TextWidth(text, font) <= column) break;
@@ -3050,35 +3787,158 @@ void LcdDisplay::UpdateWeatherUI() {
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
             if (TextWidth(text, font) > column) font = FNK_B_SMALL_FONT;
 #endif
-            lv_obj_set_style_text_font(weather_forecast_temp_labels_[i], font, 0);
+            auto temps = text_label(card, text, 1, 55, day_w - 2, kText, font);
+            lv_obj_set_style_text_align(temps, LV_TEXT_ALIGN_CENTER, 0);
         }
-        lv_label_set_text(weather_forecast_temp_labels_[i], text);
         if (day.precipitation_probability <= 100) {
             snprintf(text, sizeof(text), "%u%%", day.precipitation_probability);
         } else if (day.has_precipitation) {
-            // Provider without a probability (met.no): show the expected amount.
-            // Short enough for the 40 px B column: no space, no decimals from 10.
             if (day.precipitation_mm < 10.0f) snprintf(text, sizeof(text), Lang::Strings::UI_RAIN_MM_1, day.precipitation_mm);
             else snprintf(text, sizeof(text), Lang::Strings::UI_RAIN_MM_0, day.precipitation_mm);
         } else {
             snprintf(text, sizeof(text), "--");
         }
-        lv_label_set_text(weather_forecast_rain_labels_[i], text);
-        if (weather_forecast_day_labels_[i]) {
-            static const char* const kDays[] = {Lang::Strings::UI_DAY_SHORT_SUN, Lang::Strings::UI_DAY_SHORT_MON, Lang::Strings::UI_DAY_SHORT_TUE, Lang::Strings::UI_DAY_SHORT_WED, Lang::Strings::UI_DAY_SHORT_THU, Lang::Strings::UI_DAY_SHORT_FRI, Lang::Strings::UI_DAY_SHORT_SAT};
-            struct tm local_day{};
-            TimeOffset::ToLocalTime(now, &local_day);
-            lv_label_set_text(weather_forecast_day_labels_[i],
-                              time_valid ? kDays[(local_day.tm_wday + i + 1) % 7] : "");
+        auto rain = text_label(card, text, 1, 74, day_w - 2, kMuted, font14);
+        lv_obj_set_style_text_align(rain, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    // Room under the last row so it is not hidden behind the bottom row.
+    if (day_count > 0) {
+        auto spacer = lv_obj_create(body);
+        lv_obj_set_pos(spacer, 0, days_y + ((day_count - 1) / per_row) * 102 + 96);
+        lv_obj_set_size(spacer, 1, 8);
+        lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(spacer, 0, 0);
+    }
+
+    // Bottom row: when it was updated, refresh, back.
+    if (data.valid) {
+        struct tm updated{};
+        TimeOffset::ToLocalTime(data.last_successful_update, &updated);
+        snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_UPDATED_AT,
+                 !data.refresh_deferred && (data.last_request_failed || data.stale) ? "! " : "",
+                 updated.tm_hour, updated.tm_min);
+        // Whose data these are (after a failure not the chosen source).
+        static const char* const kSources[] = {"Open-Meteo", "MET Norway", Lang::Strings::UI_WEATHER_YANDEX};
+        if (data.provider >= 0 && data.provider < 3) {
+            const size_t used = strlen(text);
+            snprintf(text + used, sizeof(text) - used, " · %s", kSources[data.provider]);
+        }
+    } else {
+        snprintf(text, sizeof(text), "%s",
+                 data.request_active ? Lang::Strings::UI_UPDATING : Lang::Strings::UI_NOT_UPDATED);
+    }
+    // FNK0104B in portrait: smaller buttons, or the name of the source is cut.
+    text_label(weather_page_, text, s_short ? 8 : 12, page_h - 28, s_short ? 216 : s_portrait ? 182 : 250, kMuted,
+               font14);
+    auto refresh = round_button(MATERIAL_SYMBOLS_REFRESH, page_w - (s_short ? 94 : 122), page_h - 36,
+                                s_short ? 40 : 48);
+    if (data.request_active) lv_obj_add_state(refresh, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(refresh, [](lv_event_t*) {
+        // The page is rebuilt by the service timer when the request starts;
+        // never from inside this button's own event.
+        WeatherService::GetInstance().Refresh("manual");
+    }, LV_EVENT_CLICKED, this);
+    auto back = round_button(MATERIAL_SYMBOLS_ARROW_BACK, page_w - (s_short ? 50 : 64), page_h - 36,
+                             s_short ? 42 : 56);
+    lv_obj_add_event_cb(back, [](lv_event_t* event) {
+        static_cast<LcdDisplay*>(lv_event_get_user_data(event))->CloseWeatherPage();
+    }, LV_EVENT_CLICKED, this);
+}
+
+void LcdDisplay::OpenActiveSourceList() {
+    auto& radio = InternetRadioPlayer::GetInstance();
+    auto& sd = SdMusicPlayer::GetInstance();
+    auto& media = MediaPlayer::GetInstance();
+    RadioStationInfo station;
+    bool radio_source = false;
+    if (radio.IsPlaying() || radio.IsPaused()) {
+        station = radio.GetCurrentStation();
+        radio_source = true;
+    } else if (!sd.IsPlaying() && !sd.IsPaused()) {
+        radio_source = media.GetRadioStationPausedForVoice(station) || media.GetRadioStationPausedByUser(station);
+        if (!radio_source) return;  // nothing plays: the player stays where it is
+    }
+    if (radio_source) {
+#if CONFIG_FNK_AUDIUS_MUSIC
+        if (AudiusMusic* list = AudiusMusic::ForTrack(station)) {
+            SelectPlayerSource(list == &AudiusMusic::Bandcamp() ? kPlayerBandcamp : kPlayerAudius);  // its list
+            SwitchTab(1);
+            return;
+        }
+#endif
+        SwitchTab(station.online_track ? 1 : 2);
+        return;
+    }
+    if (sd.IsGeneratedPlayback() && gen_tab_enabled_) {
+        SwitchTab(3);
+        return;
+    }
+#if CONFIG_FNK_AUDIUS_MUSIC
+    SelectPlayerSource(kPlayerSd);  // the SD list
+#endif
+    SwitchTab(1);
+}
+
+void LcdDisplay::UpdateMiniPlayer() {
+    if (!mini_status_label_) return;
+    // Read the players themselves: the player page shows what its tab
+    // browses when nothing is active, which is not what plays.
+    auto& radio = InternetRadioPlayer::GetInstance();
+    auto& sd = SdMusicPlayer::GetInstance();
+    auto& media = MediaPlayer::GetInstance();
+    enum class Kind { None, Radio, Sd } kind = Kind::None;
+    RadioStationInfo station;
+    bool playing = false;
+    if (radio.IsPlaying() || radio.IsPaused()) {
+        kind = Kind::Radio;
+        station = radio.GetCurrentStation();
+        playing = radio.IsPlaying();
+    } else if (sd.IsPlaying() || sd.IsPaused()) {
+        kind = Kind::Sd;
+        playing = sd.IsPlaying();
+    } else if (media.GetRadioStationPausedForVoice(station) || media.GetRadioStationPausedByUser(station)) {
+        kind = Kind::Radio;  // radio or an online track, paused
+    }
+    const char* status = playing             ? Lang::Strings::UI_MINI_PLAYING
+                         : kind == Kind::None ? Lang::Strings::UI_NOTHING_PLAYING
+                                              : Lang::Strings::UI_MINI_PAUSED;
+    const char* source = "";
+    std::string title;
+    if (kind == Kind::Radio) {
+        source = station.online_track ? Lang::Strings::UI_SOURCE_ONLINE : Lang::Strings::UI_SOURCE_RADIO;
+#if CONFIG_FNK_AUDIUS_MUSIC
+        if (station.online_track && AudiusMusic::IsAudiusTrack(station)) source = "Audius";
+#endif
+        title = station.name;
+        if (station.online_track && !station.artist.empty()) title = station.artist + " - " + title;
+    } else if (kind == Kind::Sd) {
+        source = Lang::Strings::UI_SOURCE_SD;
+        const std::string path = sd.GetActiveTrackPath();
+        if (path.empty()) {
+            title = media.GetTitle();
+        } else {
+            std::string artist;
+            std::string song;
+            TrackDisplayParts(path, artist, song);
+            title = artist.empty() ? song : artist + " - " + song;
         }
     }
-    struct tm updated{};
-    TimeOffset::ToLocalTime(data.last_successful_update, &updated);
-    snprintf(text, sizeof(text), Lang::Strings::UI_WEATHER_UPDATED_AT,
-             !data.refresh_deferred && (data.last_request_failed || data.stale) ? "! " : "",
-             updated.tm_hour, updated.tm_min);
-    lv_label_set_text(weather_updated_label_, text);
-    ESP_LOGI(TAG, "WEATHER_UI_UPDATE valid=1 stale=%d", data.stale || data.last_request_failed);
+    auto set_if_changed = [](lv_obj_t* label, const char* value) {
+        if (std::strcmp(lv_label_get_text(label), value) != 0) lv_label_set_text(label, value);
+    };
+    set_if_changed(mini_status_label_, status);
+    set_if_changed(mini_source_label_, source);
+    set_if_changed(mini_title_label_, title.c_str());
+    if (mini_buttons_[1]) {
+        set_if_changed(lv_obj_get_child(mini_buttons_[1], 0),
+                       playing ? MATERIAL_SYMBOLS_PAUSE : MATERIAL_SYMBOLS_PLAY_ARROW);
+    }
+    lv_obj_t* const sources[3] = {media_prev_button_, nullptr, media_next_button_};
+    for (int index : {0, 2}) {
+        if (!mini_buttons_[index] || !sources[index]) continue;
+        const bool disabled = lv_obj_has_state(sources[index], LV_STATE_DISABLED);
+        lv_obj_set_style_opa(mini_buttons_[index], disabled ? LV_OPA_40 : LV_OPA_COVER, 0);
+    }
 }
 #endif
 
@@ -3295,12 +4155,19 @@ void LcdDisplay::DestroyBootAnimation() {
 
 void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
     if (!radio_list_panel_) return;
-    if (radio_favorites_button_) {
-        if (media_browser_mode_ == MediaBrowserMode::Radio) lv_obj_remove_flag(radio_favorites_button_, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(radio_favorites_button_, LV_OBJ_FLAG_HIDDEN);
-        auto* star = lv_obj_get_child(radio_favorites_button_, 0);
-        lv_label_set_text(star, radio_favorites_only_ ? "★" : "☆");
-        lv_obj_set_style_text_color(star, radio_favorites_only_ ? kAccent : kMuted, 0);
+    for (int tab = 0; tab < 3; ++tab) {
+        auto* tab_button = radio_tab_buttons_[tab];
+        if (!tab_button) continue;
+        if (media_browser_mode_ == MediaBrowserMode::Radio) lv_obj_remove_flag(tab_button, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(tab_button, LV_OBJ_FLAG_HIDDEN);
+        const bool selected = tab == radio_tab_;
+        lv_obj_set_style_bg_color(tab_button, selected ? kAccent : kCard, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(tab_button, 0), selected ? kText : kMuted, 0);
+    }
+    if (media_list_title_label_ && media_browser_mode_ == MediaBrowserMode::Radio) {
+        lv_obj_add_flag(media_list_title_label_, LV_OBJ_FLAG_HIDDEN);   // the tabs take the place of the title
+    } else if (media_list_title_label_) {
+        lv_obj_remove_flag(media_list_title_label_, LV_OBJ_FLAG_HIDDEN);
     }
     if (media_list_title_label_)
         lv_label_set_text(media_list_title_label_, media_browser_mode_ == MediaBrowserMode::Radio
@@ -3341,9 +4208,9 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
             const int index = player_page_ * rows_per_page + row;
             if (row >= static_cast<int>(page_tracks.size())) break;
             const std::string& track = page_tracks[row];
-            const std::string display = TrackTwoLines(track, &font_noto_sans_radio_14_4, PanelWidth(156));
+            const std::string display = TrackTwoLines(track, &font_noto_sans_radio_14_4, PanelWidth(156 + s_list_dx));
             const int row_h = RowHeight(display);
-            auto card = lv_btn_create(radio_list_panel_); lv_obj_set_size(card, 168, row_h); lv_obj_set_pos(card, 0, row_y); row_y += row_h + 3;
+            auto card = lv_btn_create(radio_list_panel_); lv_obj_set_size(card, 168 + s_list_dx, row_h); lv_obj_set_pos(card, 0, row_y); row_y += row_h + 3;
             lv_obj_set_style_bg_color(card, kCard, 0); lv_obj_set_style_border_width(card, 0, 0); lv_obj_set_style_shadow_width(card, 0, 0); DisableScroll(card);
             lv_obj_set_style_pad_all(card, 0, 0);
             // Artist over title, each line cut to the row.
@@ -3356,7 +4223,7 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
                 lv_obj_set_style_border_color(card, kAccent, 0);
                 active_row = card;
             }
-            lv_obj_set_width(name, 158); lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
+            lv_obj_set_width(name, 158 + s_list_dx); lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
             lv_obj_align(name, LV_ALIGN_LEFT_MID, 4, 0);
             auto* item = new TrackItemData{this, index};
             lv_obj_add_event_cb(card, [](lv_event_t* e) {
@@ -3392,13 +4259,21 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
         return;
     }
     const uint32_t catalog_generation = RadioStorage::GetInstance().GetCatalogGeneration();
+    const uint32_t manual_generation = ManualRadio::GetInstance().Generation();
+    const bool manual_changed = manual_generation != radio_manual_generation_;
     const bool reload_catalog = reload_radio_catalog || !radio_catalog_cache_loaded_ ||
-                                catalog_generation != radio_catalog_cache_generation_;
+                                catalog_generation != radio_catalog_cache_generation_ || manual_changed;
     if (reload_catalog) {
         std::vector<RadioStationInfo> stations;
         if (RadioStorage::GetInstance().GetCatalog(stations)) {
             radio_catalog_cache_.clear();
-            radio_catalog_cache_.reserve(stations.size());
+            // the user's own stations come first (the "My" tab and the head of the favorites), then the catalog
+            std::vector<ManualStation> manual_stations;
+            ManualRadio::GetInstance().List(manual_stations);
+            radio_catalog_cache_.reserve(manual_stations.size() + stations.size());
+            for (auto& manual : manual_stations) radio_catalog_cache_.push_back({std::move(manual.id), std::move(manual.name)});
+            radio_manual_generation_ = manual_generation;
+            radio_visible_valid_ = false;
             for (auto& station : stations) {
                 radio_catalog_cache_.push_back({std::move(station.stationuuid),
                                                 std::move(station.name)});
@@ -3427,7 +4302,7 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
     const uint64_t favorites_stamp = RadioStorage::GetInstance().GetFavoritesStamp();
     if (reload_catalog || !radio_visible_valid_ || favorites_stamp != radio_visible_favorites_stamp_ ||
         radio_catalog_cache_generation_ != radio_visible_generation_ ||
-        radio_favorites_only_ != radio_visible_favorites_only_) {
+        radio_tab_ != radio_visible_tab_) {
         if (!radio_visible_valid_ || favorites_stamp != radio_visible_favorites_stamp_) {
             std::vector<RadioStationInfo> favorites;
             RadioStorage::GetInstance().GetFavorites(favorites);
@@ -3437,12 +4312,15 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
         }
         radio_visible_.clear();
         for (int i = 0; i < static_cast<int>(stations.size()); ++i) {
-            if (!radio_favorites_only_ || radio_favorite_uuids_.count(stations[i].stationuuid))
-                radio_visible_.push_back(i);
+            const bool manual = ManualRadio::IsManualId(stations[i].stationuuid);
+            const bool show = radio_tab_ == 0 ? !manual
+                              : radio_tab_ == 1 ? manual
+                                                : radio_favorite_uuids_.count(stations[i].stationuuid) != 0;
+            if (show) radio_visible_.push_back(i);
         }
         radio_visible_favorites_stamp_ = favorites_stamp;
         radio_visible_generation_ = radio_catalog_cache_generation_;
-        radio_visible_favorites_only_ = radio_favorites_only_;
+        radio_visible_tab_ = radio_tab_;
         radio_visible_valid_ = true;
     }
     const auto& visible = radio_visible_;
@@ -3463,7 +4341,12 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
     if (visible.empty()) {
         auto l = lv_label_create(radio_list_panel_);
         lv_obj_set_style_text_font(l, &font_noto_sans_radio_16_4, 0);
-        lv_label_set_text(l, radio_favorites_only_ ? Lang::Strings::UI_NO_FAVORITES : Lang::Strings::UI_NO_STATIONS);
+        lv_obj_set_style_text_color(l, kMuted, 0);  // as "No tracks" on the SD list
+        lv_obj_set_width(l, lv_pct(100));
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+        lv_label_set_text(l, radio_tab_ == 2 ? Lang::Strings::UI_NO_FAVORITES
+                             : radio_tab_ == 1 ? Lang::Strings::UI_NO_MY_STATIONS
+                                               : Lang::Strings::UI_NO_STATIONS);
         if (radio_page_label_) lv_label_set_text(radio_page_label_, "1 / 1");
         FinishMediaList("empty", "", nullptr, 0);
         return;
@@ -3473,9 +4356,9 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
     for (int row = 0; row < rows_per_page; ++row) {
         const int slot = radio_page_ * rows_per_page + row; if (slot >= static_cast<int>(visible.size())) break;
         const int i = visible[slot];
-        const std::string display = SplitTwoLines(stations[i].name, &font_noto_sans_radio_14_4, PanelWidth(138));
+        const std::string display = SplitTwoLines(stations[i].name, &font_noto_sans_radio_14_4, PanelWidth(138 + s_list_dx));
         const int row_h = RowHeight(display);
-        auto card = lv_btn_create(radio_list_panel_); lv_obj_set_size(card, 168, row_h); lv_obj_set_pos(card, 0, row_y); row_y += row_h + 3;
+        auto card = lv_btn_create(radio_list_panel_); lv_obj_set_size(card, 168 + s_list_dx, row_h); lv_obj_set_pos(card, 0, row_y); row_y += row_h + 3;
         lv_obj_set_style_bg_color(card, kCard, 0); lv_obj_set_style_border_width(card, 0, 0); lv_obj_set_style_shadow_width(card, 0, 0); DisableScroll(card);
         lv_obj_set_style_pad_all(card, 0, 0);
         const bool favorite = radio_favorite_uuids_.count(stations[i].stationuuid) != 0;
@@ -3491,7 +4374,7 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
         auto name = lv_label_create(card);
         lv_label_set_text(name, display.c_str());
         lv_obj_set_style_text_font(name, &font_noto_sans_radio_14_4, 0);
-        lv_obj_set_width(name, 140);
+        lv_obj_set_width(name, 140 + s_list_dx);
         lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 20, 0);
@@ -3504,7 +4387,7 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
         auto* uuid = new std::string(stations[i].stationuuid); lv_obj_add_event_cb(card, [](lv_event_t* e) { auto* u = static_cast<std::string*>(lv_event_get_user_data(e)); if (lv_event_get_code(e) == LV_EVENT_DELETE) delete u; else if (lv_event_get_code(e) == LV_EVENT_CLICKED) { RadioBrowser::GetInstance().SetSelectedStationUuid(*u); const std::string station_uuid = *u; MediaPlayer::GetInstance().RunOnMediaTask([station_uuid]() { RadioBrowser::GetInstance().PlayStation("", "", station_uuid); }); } }, LV_EVENT_ALL, uuid);
     }
     if (radio_page_label_) lv_label_set_text_fmt(radio_page_label_, "%d / %d", radio_page_ + 1, pages);
-    FinishMediaList((radio_favorites_only_ ? "favorites" : "radio") + std::to_string(radio_page_), playing_uuid,
+    FinishMediaList((radio_tab_ == 2 ? "favorites" : radio_tab_ == 1 ? "mine" : "radio") + std::to_string(radio_page_), playing_uuid,
                     playing_row, scroll);
 }
 
@@ -3580,11 +4463,16 @@ lv_obj_t* AudiusButton(lv_obj_t* parent, const char* text, int x, int y, int w, 
     return button;
 }
 
+// The mood and the genre: side by side, one under the other on the narrow FNK0104B list.
+bool AudiusButtonsStacked() {
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-constexpr int kAudiusListTop = 103;
+    return !s_portrait;
 #else
-constexpr int kAudiusListTop = 74;
+    return false;
 #endif
+}
+
+int AudiusListTop() { return AudiusButtonsStacked() ? 103 : s_short ? 68 : 74; }
 
 void SetShown(lv_obj_t* object, bool shown) {
     if (shown) lv_obj_remove_flag(object, LV_OBJ_FLAG_HIDDEN);
@@ -3598,42 +4486,57 @@ void SetChosen(lv_obj_t* button, bool chosen) {
 
 }  // namespace
 
+AudiusMusic& LcdDisplay::ShownList() const {
+    return player_source_ == kPlayerBandcamp ? AudiusMusic::Bandcamp() : AudiusMusic::GetInstance();
+}
+
 void LcdDisplay::CreateAudiusControls() {
     AudiusMusic::GetInstance().Start();
-    audius_source_ = Settings("audius").GetBool("source", false);
+    AudiusMusic::Bandcamp().Start();
+    {
+        Settings settings("audius");
+        // audius/src: 0 SD, 1 Audius, 2 Bandcamp. Before it, audius/source said only "Audius or not".
+        player_source_ = settings.GetInt("src", settings.GetBool("source", false) ? kPlayerAudius : kPlayerSd);
+    }
+    if (player_source_ != kPlayerAudius && player_source_ != kPlayerBandcamp) player_source_ = kPlayerSd;
+    if (player_source_ != kPlayerSd && !ShownList().Enabled()) player_source_ = kPlayerSd;  // switched off since
     auto* side = media_list_side_;
-    source_sd_button_ = AudiusButton(side, "SD", 6, 6, 50, 30);
-    lv_obj_add_event_cb(source_sd_button_, [](lv_event_t* e) {
-        static_cast<LcdDisplay*>(lv_event_get_user_data(e))->SelectPlayerSource(false);
-    }, LV_EVENT_CLICKED, this);
-    source_audius_button_ = AudiusButton(side, "Audius", 60, 6, 84, 30);
-    lv_obj_add_event_cb(source_audius_button_, [](lv_event_t* e) {
-        static_cast<LcdDisplay*>(lv_event_get_user_data(e))->SelectPlayerSource(true);
-    }, LV_EVENT_CLICKED, this);
-    audius_refresh_button_ = AudiusButton(side, MATERIAL_SYMBOLS_REFRESH, 148, 6, 34, 30);
+    source_sd_button_ = AudiusButton(side, Lang::Strings::UI_SOURCE_SD, 6, 6, 44, 30);
+    source_audius_button_ = AudiusButton(side, Lang::Strings::UI_SOURCE_AS, 52, 6, 44, 30);
+    source_bandcamp_button_ = AudiusButton(side, Lang::Strings::UI_SOURCE_BC, 98, 6, 44, 30);
+    const int kinds[3] = {kPlayerSd, kPlayerAudius, kPlayerBandcamp};
+    lv_obj_t* buttons[3] = {source_sd_button_, source_audius_button_, source_bandcamp_button_};
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_set_user_data(buttons[i], reinterpret_cast<void*>(static_cast<intptr_t>(kinds[i])));
+        lv_obj_add_event_cb(buttons[i], [](lv_event_t* e) {
+            const auto kind = reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(e)));
+            static_cast<LcdDisplay*>(lv_event_get_user_data(e))->SelectPlayerSource(static_cast<int>(kind));
+        }, LV_EVENT_CLICKED, this);
+    }
+    audius_refresh_button_ = AudiusButton(side, MATERIAL_SYMBOLS_REFRESH, 148 + s_list_dx, 6, 34, 30);
     lv_obj_set_style_text_font(lv_obj_get_child(audius_refresh_button_, 0), &BUILTIN_ICON_FONT, 0);
     lv_obj_add_event_cb(audius_refresh_button_, [](lv_event_t* e) {
-        AudiusMusic::GetInstance().Refresh();
-        static_cast<LcdDisplay*>(lv_event_get_user_data(e))->RefreshRadioCatalogPage();
+        auto* display = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        display->ShownList().Refresh();  // Audius: another selection; Bandcamp: the following 10
+        display->RefreshRadioCatalogPage();
     }, LV_EVENT_CLICKED, this);
-#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-    audius_mood_button_ = AudiusButton(side, Lang::Strings::UI_AUDIUS_MOOD, 6, 40, 176, 28);
-#else
-    audius_mood_button_ = AudiusButton(side, Lang::Strings::UI_AUDIUS_MOOD, 4, 40, 89, 30);
-#endif
+    const bool stacked = AudiusButtonsStacked();
+    const int choice_y = s_short ? 38 : 40;
+    const int choice_h = s_short ? 27 : 30;
+    audius_mood_button_ = stacked ? AudiusButton(side, Lang::Strings::UI_AUDIUS_MOOD, 6, 40, 176, 28)
+                                  : AudiusButton(side, Lang::Strings::UI_AUDIUS_MOOD, 4, choice_y,
+                                                 89 + s_list_dx / 2, choice_h);
     lv_obj_add_event_cb(audius_mood_button_, [](lv_event_t* e) {
         static_cast<LcdDisplay*>(lv_event_get_user_data(e))->OpenAudiusPicker(true);
     }, LV_EVENT_CLICKED, this);
-#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-    audius_genre_button_ = AudiusButton(side, Lang::Strings::UI_AUDIUS_GENRE, 6, 71, 176, 28);
-#else
-    audius_genre_button_ = AudiusButton(side, Lang::Strings::UI_AUDIUS_GENRE, 95, 40, 89, 30);
-#endif
+    audius_genre_button_ = stacked ? AudiusButton(side, Lang::Strings::UI_AUDIUS_GENRE, 6, 71, 176, 28)
+                                   : AudiusButton(side, Lang::Strings::UI_AUDIUS_GENRE, 95 + s_list_dx / 2, choice_y,
+                                                  89 + s_list_dx / 2, choice_h);
     lv_obj_add_event_cb(audius_genre_button_, [](lv_event_t* e) {
         static_cast<LcdDisplay*>(lv_event_get_user_data(e))->OpenAudiusPicker(false);
     }, LV_EVENT_CLICKED, this);
-    for (auto* object : {source_sd_button_, source_audius_button_, audius_refresh_button_, audius_mood_button_,
-                         audius_genre_button_}) {
+    for (auto* object : {source_sd_button_, source_audius_button_, source_bandcamp_button_, audius_refresh_button_,
+                         audius_mood_button_, audius_genre_button_}) {
         lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
     }
     // A swipe to the side turns the Audius list to the 10 tracks before or after.
@@ -3646,32 +4549,53 @@ void LcdDisplay::CreateAudiusControls() {
         if (direction != LV_DIR_LEFT && direction != LV_DIR_RIGHT) return;
         lv_indev_wait_release(input);  // the swipe does not play the row under the finger
         // The list is rebuilt by the service timer: not from inside the touch of one of its rows.
-        AudiusMusic::GetInstance().ChangePage(direction == LV_DIR_LEFT ? 1 : -1);
+        display->ShownList().ChangePage(direction == LV_DIR_LEFT ? 1 : -1);
     }, LV_EVENT_GESTURE, this);
 }
 
-// The head of the right panel: the title, or the SD | Audius switch of the player with the Audius buttons under it.
+// The head of the right panel: the title, or the SD | AS | BC switch of the player (the sources switched on in the
+// settings) with the buttons of the online list under it (mood and genre: Audius only).
 void LcdDisplay::ApplyAudiusLayout() {
     if (!source_sd_button_) return;
+    if (player_source_ != kPlayerSd && !ShownList().Enabled()) player_source_ = kPlayerSd;  // switched off just now
     const bool player = media_browser_mode_ == MediaBrowserMode::Player;
     const bool audius = AudiusListShown();
-    SetShown(media_list_title_label_, !player);
-    SetShown(source_sd_button_, player);
-    SetShown(source_audius_button_, player);
-    SetChosen(source_sd_button_, !audius_source_);
-    SetChosen(source_audius_button_, audius_source_);
-    for (auto* object : {audius_refresh_button_, audius_mood_button_, audius_genre_button_}) SetShown(object, audius);
+    // On the radio the tabs take the place of the title: shown, it peeks out between them.
+    SetShown(media_list_title_label_, !player && media_browser_mode_ != MediaBrowserMode::Radio);
+    const bool shown[3] = {player, player && AudiusMusic::SourceEnabled(AudiusMusic::Source::Audius),
+                           player && AudiusMusic::SourceEnabled(AudiusMusic::Source::Bandcamp)};
+    lv_obj_t* buttons[3] = {source_sd_button_, source_audius_button_, source_bandcamp_button_};
+    const int count = shown[0] + shown[1] + shown[2];
+    // The switch fills the place left of the refresh button.
+    const int width = count > 0 ? (138 + s_list_dx - 4 * (count - 1)) / count : 0;
+    int x = 6;
+    for (int i = 0; i < 3; ++i) {
+        SetShown(buttons[i], shown[i]);
+        SetChosen(buttons[i], player_source_ == i);
+        if (!shown[i]) continue;
+        lv_obj_set_pos(buttons[i], x, 6);
+        lv_obj_set_width(buttons[i], width);
+        lv_obj_set_width(lv_obj_get_child(buttons[i], 0), width - 2);
+        x += width + 4;
+    }
+    SetShown(audius_refresh_button_, audius);
+    const bool moods = audius && player_source_ == kPlayerAudius;
+    for (auto* object : {audius_mood_button_, audius_genre_button_}) SetShown(object, moods);
     for (auto* object : {radio_page_label_, media_prev_page_button_, media_next_page_button_}) SetShown(object, !audius);
-    if (audius != audius_layout_) {  // the Audius list reaches the bottom, below its buttons
-        audius_layout_ = audius;
-        lv_obj_set_pos(radio_list_panel_, 6, audius ? kAudiusListTop : 40);
-        lv_obj_set_size(radio_list_panel_, 178, audius ? 270 - kAudiusListTop : 190);
+    // An online list reaches the bottom, below its buttons (Bandcamp has no mood and genre row).
+    const int layout = !audius ? 0 : moods ? 1 : 2;
+    if (layout != audius_layout_) {
+        audius_layout_ = layout;
+        const int top = layout == 1 ? AudiusListTop() : 40;
+        lv_obj_set_pos(radio_list_panel_, 6, top);
+        lv_obj_set_size(radio_list_panel_, 178 + s_list_dx, audius ? 270 - top + s_list_dh : ListHeight());
     }
     if (!audius) CloseAudiusPicker();
 }
 
 void LcdDisplay::RefreshAudiusList() {
-    auto& audius = AudiusMusic::GetInstance();
+    auto& audius = ShownList();
+    const bool bandcamp = audius.source() == AudiusMusic::Source::Bandcamp;
     const auto snapshot = audius.GetSnapshot();
     audius_shown_revision_ = snapshot.revision;
     lv_label_set_text(lv_obj_get_child(audius_mood_button_, 0),
@@ -3680,19 +4604,19 @@ void LcdDisplay::RefreshAudiusList() {
                       snapshot.genre.empty() ? Lang::Strings::UI_AUDIUS_GENRE : AudiusShownName(snapshot.genre.c_str()));
     SetChosen(audius_refresh_button_, snapshot.loading);
 
-    // The Audius track that is playing or paused, framed below.
+    // The track of this list that is playing or paused, framed below.
     std::string playing;
     RadioStationInfo station;
     auto& radio = InternetRadioPlayer::GetInstance();
     auto& media = MediaPlayer::GetInstance();
     if (radio.IsActive()) station = radio.GetCurrentStation();
     else if (!media.GetRadioStationPausedForVoice(station)) media.GetRadioStationPausedByUser(station);
-    if (AudiusMusic::IsAudiusTrack(station)) playing = station.url_resolved;
+    if (AudiusMusic::ForTrack(station) == &audius) playing = station.url_resolved;
 
     const int32_t scroll = lv_obj_get_scroll_y(radio_list_panel_);
     lv_obj_clean(radio_list_panel_);
     audius_ids_.clear();
-    std::string key = "audius";
+    std::string key = bandcamp ? "bandcamp" : "audius";
     lv_obj_t* playing_row = nullptr;
     int row_y = 0;
     if (snapshot.unavailable) {
@@ -3705,10 +4629,11 @@ void LcdDisplay::RefreshAudiusList() {
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_font(note, &font_noto_sans_radio_14_4, 0);
         lv_obj_set_style_text_color(note, lv_color_hex(0xF87171), 0);
-        lv_label_set_text(note, Lang::Strings::UI_AUDIUS_UNAVAILABLE);
+        lv_label_set_text(note, bandcamp ? Lang::Strings::UI_BANDCAMP_UNAVAILABLE : Lang::Strings::UI_AUDIUS_UNAVAILABLE);
         lv_obj_add_flag(note, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(note, [](lv_event_t*) { AudiusMusic::GetInstance().PlayCurrent(); }, LV_EVENT_CLICKED,
-                            nullptr);
+        lv_obj_add_event_cb(note, [](lv_event_t* e) {
+            static_cast<LcdDisplay*>(lv_event_get_user_data(e))->ShownList().PlayCurrent();
+        }, LV_EVENT_CLICKED, this);
         lv_obj_update_layout(note);
         row_y += lv_obj_get_height(note) + 6;
     }
@@ -3718,10 +4643,10 @@ void LcdDisplay::RefreshAudiusList() {
         key += '|' + track.id;
         std::string text = FitLine(track.title, &font_noto_sans_radio_14_4, PanelWidth(156));
         if (!track.artist.empty())
-            text = FitLine(track.artist, &font_noto_sans_radio_14_4, PanelWidth(156)) + "\n" + text;
+            text = FitLine(track.artist, &font_noto_sans_radio_14_4, PanelWidth(156 + s_list_dx)) + "\n" + text;
         const int row_h = RowHeight(text);
         auto* card = lv_btn_create(radio_list_panel_);
-        lv_obj_set_size(card, 168, row_h);
+        lv_obj_set_size(card, 168 + s_list_dx, row_h);
         lv_obj_set_pos(card, 0, row_y);
         row_y += row_h + 3;
         lv_obj_set_style_bg_color(card, kCard, 0);
@@ -3733,10 +4658,10 @@ void LcdDisplay::RefreshAudiusList() {
         lv_label_set_text(name, text.c_str());
         lv_obj_set_style_text_font(name, &font_noto_sans_radio_14_4, 0);
         lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
-        lv_obj_set_width(name, 158);
+        lv_obj_set_width(name, 158 + s_list_dx);
         lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 4, 0);
-        if (!playing.empty() && AudiusMusic::StreamUrl(track.id) == playing) {
+        if (!playing.empty() && audius.TrackUrl(track.id) == playing) {
             lv_obj_set_style_bg_color(card, kCardHi, 0);
             lv_obj_set_style_border_width(card, 2, 0);
             lv_obj_set_style_border_color(card, kAccent, 0);
@@ -3747,7 +4672,7 @@ void LcdDisplay::RefreshAudiusList() {
             auto* display = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
             const auto index = reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(e)));
             if (index >= 0 && index < static_cast<intptr_t>(display->audius_ids_.size()))
-                AudiusMusic::GetInstance().PlayId(display->audius_ids_[index]);
+                display->ShownList().PlayId(display->audius_ids_[index]);
         }, LV_EVENT_CLICKED, this);
     }
     if (snapshot.tracks.empty()) {
@@ -3756,23 +4681,27 @@ void LcdDisplay::RefreshAudiusList() {
         lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_font(note, &font_noto_sans_radio_14_4, 0);
         lv_obj_set_style_text_color(note, kMuted, 0);
-        lv_label_set_text(note, snapshot.loading  ? Lang::Strings::UI_AUDIUS_LOADING
-                                : snapshot.failed ? Lang::Strings::UI_AUDIUS_FAILED
-                                                  : Lang::Strings::UI_AUDIUS_EMPTY);
+        lv_label_set_text(note, snapshot.loading       ? Lang::Strings::UI_AUDIUS_LOADING
+                                : snapshot.failed      ? Lang::Strings::UI_AUDIUS_FAILED
+                                : snapshot.no_question ? Lang::Strings::UI_BANDCAMP_HINT
+                                                       : Lang::Strings::UI_AUDIUS_EMPTY);
         if (snapshot.failed) {
             lv_obj_add_flag(note, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_add_event_cb(note, [](lv_event_t*) { AudiusMusic::GetInstance().Refresh(); }, LV_EVENT_CLICKED, nullptr);
+            lv_obj_add_event_cb(note, [](lv_event_t* e) {
+                static_cast<LcdDisplay*>(lv_event_get_user_data(e))->ShownList().Refresh();
+            }, LV_EVENT_CLICKED, this);
         }
     }
     FinishMediaList(key, playing, playing_row, scroll);
 }
 
-void LcdDisplay::SelectPlayerSource(bool audius) {
-    if (audius == audius_source_) return;
-    audius_source_ = audius;
-    Settings("audius", true).SetBool("source", audius);
-    if (audius) {
-        AudiusMusic::GetInstance().EnsureLoaded();
+void LcdDisplay::SelectPlayerSource(int source) {
+    if (source == player_source_) return;
+    player_source_ = source;
+    if (player_source_ != kPlayerSd && !ShownList().Enabled()) player_source_ = kPlayerSd;
+    Settings("audius", true).SetInt("src", player_source_);
+    if (player_source_ != kPlayerSd) {
+        ShownList().EnsureLoaded();
     } else {
         std::string error;
         if (!MediaPlayer::GetInstance().PrepareSdPlaylist(error))
@@ -3782,13 +4711,38 @@ void LcdDisplay::SelectPlayerSource(bool audius) {
     UpdateServiceIndicators();
 }
 
+// The sound settings: Audius (0) or Bandcamp (1) on or off.
+void LcdDisplay::SetMusicSourceEnabled(int source, bool enabled) {
+    const auto kind = source == 0 ? AudiusMusic::Source::Audius : AudiusMusic::Source::Bandcamp;
+    if (AudiusMusic::SourceEnabled(kind) == enabled) return;
+    AudiusMusic::SetSourceEnabled(kind, enabled);
+    ShowMusicSourceChoice();
+    // Its list was the one shown: the player goes back to the card.
+    if (!enabled && player_source_ == (source == 0 ? kPlayerAudius : kPlayerBandcamp)) SelectPlayerSource(kPlayerSd);
+    else RefreshRadioCatalogPage();
+}
+
+void LcdDisplay::ShowMusicSourceChoice() {
+    const bool on[2] = {AudiusMusic::SourceEnabled(AudiusMusic::Source::Audius),
+                        AudiusMusic::SourceEnabled(AudiusMusic::Source::Bandcamp)};
+    for (int source = 0; source < 2; ++source) {
+        for (int i = 0; i < 2; ++i) {
+            auto* choice = settings_source_buttons_[source][i];
+            if (choice == nullptr) continue;
+            const bool selected = (i == 0) == on[source];
+            lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
+        }
+    }
+}
+
 void LcdDisplay::OpenAudiusPicker(bool moods) {
     CloseAudiusPicker();
     audius_picking_mood_ = moods;
     const auto snapshot = AudiusMusic::GetInstance().GetSnapshot();
     audius_picker_ = lv_obj_create(media_list_side_);
     lv_obj_set_pos(audius_picker_, 0, 0);
-    lv_obj_set_size(audius_picker_, 188, 276);
+    lv_obj_set_size(audius_picker_, 188 + s_list_dx, 276 + s_list_dh);
     lv_obj_set_style_bg_color(audius_picker_, kPanel2, 0);
     lv_obj_set_style_bg_opa(audius_picker_, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(audius_picker_, 0, 0);
@@ -3800,7 +4754,7 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
     lv_obj_set_style_text_font(title, &font_noto_sans_radio_14_4, 0);
     lv_obj_set_style_text_color(title, kText, 0);
     lv_obj_set_pos(title, 10, 12);
-    auto* close = AudiusButton(audius_picker_, MATERIAL_SYMBOLS_CLOSE, 148, 6, 34, 30);
+    auto* close = AudiusButton(audius_picker_, MATERIAL_SYMBOLS_CLOSE, 148 + s_list_dx, 6, 34, 30);
     lv_obj_set_style_text_font(lv_obj_get_child(close, 0), &BUILTIN_ICON_FONT, 0);
     lv_obj_add_event_cb(close, [](lv_event_t* e) {
         static_cast<LcdDisplay*>(lv_event_get_user_data(e))->CloseAudiusPicker();
@@ -3808,7 +4762,7 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
 
     auto* list = lv_obj_create(audius_picker_);
     lv_obj_set_pos(list, 6, 42);
-    lv_obj_set_size(list, 178, 228);
+    lv_obj_set_size(list, 178 + s_list_dx, 228 + s_list_dh);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 0, 0);
@@ -3826,7 +4780,7 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
         const char* shown = index > 0 ? AudiusShownName(names[index - 1])
                             : moods   ? Lang::Strings::UI_AUDIUS_ANY_MOOD
                                       : Lang::Strings::UI_AUDIUS_ANY_GENRE;
-        auto* item = AudiusButton(list, shown, 0, index * 38, 168, 34);
+        auto* item = AudiusButton(list, shown, 0, index * 38, 168 + s_list_dx, 34);
         if (index == 0 ? chosen.empty() : chosen == names[index - 1]) {
             SetChosen(item, true);
             chosen_item = item;
@@ -3853,7 +4807,7 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
     lv_obj_set_style_text_font(terms, &font_noto_sans_radio_14_4, 0);
     lv_obj_set_style_text_color(terms, kMuted, 0);
     lv_obj_set_style_text_align(terms, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(terms, 168);
+    lv_obj_set_width(terms, 168 + s_list_dx);
     lv_obj_set_pos(terms, 0, (count + 1) * 38 + 6);
     if (chosen_item) {
         lv_obj_update_layout(list);
@@ -3925,7 +4879,18 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
         return;
     }
     lv_anim_delete(chat_message_label_, nullptr);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    // One running line: a line break (the activation message has them) would make it scroll up instead of sideways.
+    if (content != nullptr && std::strchr(content, '\n') != nullptr) {
+        std::string line(content);
+        std::replace(line.begin(), line.end(), '\n', ' ');
+        lv_label_set_text(chat_message_label_, line.c_str());
+    } else {
+        lv_label_set_text(chat_message_label_, content);
+    }
+#else
     lv_label_set_text(chat_message_label_, content);
+#endif
     // Show bottom_bar_ only when there is content (and subtitle is not globally hidden)
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
     if (bottom_bar_ != nullptr) {
@@ -3949,7 +4914,7 @@ void LcdDisplay::SetChatMessage(const char* role, const char* content) {
     // Re-align bottom_bar_ after text change so it stays anchored to the bottom
     // as its height adapts to the wrapped content.
     if (bottom_bar_ != nullptr) {
-        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_LEFT, 0, -4);
+        lv_obj_align(bottom_bar_, s_portrait ? LV_ALIGN_BOTTOM_MID : LV_ALIGN_BOTTOM_LEFT, 0, s_portrait ? -6 : -4);
     }
 #endif
 }
@@ -4232,6 +5197,10 @@ void LcdDisplay::UpdateFaceMusicFeed(uint32_t now_ms) {
 
 void LcdDisplay::PlayReaction(FaceReaction reaction, FaceReactionSource source) {
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    // The wake word comes here from the main task: the face changes LVGL objects, so the display lock is needed (without
+    // it the drawing task and this one spoiled the list of areas to redraw, and the main task hung in lv_inv_area when
+    // the wake word opened closed eyes). The lock is recursive: the tap on the face already holds it.
+    DisplayLockGuard lock(this);
     if (!anime_face_.IsInitialized()) return;
     anime_face_.PlayReaction(reaction, source);
     return;
@@ -4264,6 +5233,16 @@ void LcdDisplay::SetTheme(Theme* theme) {
         lv_obj_set_style_text_font(battery_label_, icon_font, 0);
         lv_obj_set_style_text_font(network_label_, icon_font, 0);
     }
+
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    // As on the P4 screen: the assets theme (applied when the assets load)
+    // only brings its fonts. The colours belong to the FNK theme, which
+    // switches them itself (ApplyPalette); the AI screen's bottom bar and the
+    // low battery popup keep the colours SetupUI() gave them.
+    lv_obj_set_style_text_font(screen, text_font, 0);
+    Display::SetTheme(lvgl_theme);
+    return;
+#endif
 
     // Set parent text color
     lv_obj_set_style_text_font(screen, text_font, 0);
@@ -4534,10 +5513,12 @@ void LcdDisplay::UpdateMediaProgress(bool online, const RadioStationInfo& online
         if (duration) right = format(duration);
     } else if (active_media_source_ == ActiveMediaSource::Radio) {
         // Radio: how much audio is buffered ahead.
+        const uint32_t capacity = std::max<uint32_t>(
+            Application::GetInstance().GetAudioService().GetRadioBufferCapacityMs(), RADIO_PREBUFFER_MS);
         const uint32_t buffered = std::min<uint32_t>(
-            Application::GetInstance().GetAudioService().GetRadioBufferedMs(), RADIO_PREBUFFER_MS);
+            Application::GetInstance().GetAudioService().GetRadioBufferedMs(), capacity);
         show = true;
-        value = static_cast<int>(buffered * 1000 / RADIO_PREBUFFER_MS);
+        value = static_cast<int>(buffered * 1000 / capacity);
         char text[12];
         std::snprintf(text, sizeof(text), "%.1fs", buffered / 1000.0f);
         right = text;
@@ -4638,7 +5619,7 @@ void LcdDisplay::DrawEqualizer() {
         for (int y = std::max(0, y0); y <= std::min(side - 1, y1); ++y)
             std::fill(eq_buf_ + y * side + std::max(0, x), eq_buf_ + y * side + std::min(side, x + bar), colour);
     };
-    const uint16_t cap_colour = rgb565(lv_color_hex(0xE8F4F2));
+    const uint16_t cap_colour = rgb565(kText);
     for (int i = 0; i < bands; ++i) {
         const int x = x0 + i * pitch;
         const int cells = std::clamp(static_cast<int>(eq_level_[i] * max_cells + 0.5f), 1, max_cells);
@@ -4739,10 +5720,12 @@ struct FirmwareLanguage {
     const char* key;  // the manifest variant key
     const char* name;
 };
-const FirmwareLanguage kFirmwareLanguages[2] = {
+const FirmwareLanguage kFirmwareLanguages[] = {
     {"RU", Lang::Strings::UI_LANGUAGE_NAME_RU},
     {"EN", Lang::Strings::UI_LANGUAGE_NAME_EN},
+    {"UK", Lang::Strings::UI_LANGUAGE_NAME_UK},
 };
+constexpr int kFirmwareLanguageCount = sizeof(kFirmwareLanguages) / sizeof(kFirmwareLanguages[0]);
 
 }  // namespace
 
@@ -4756,12 +5739,21 @@ void LcdDisplay::StartOtaCheck() {
         const bool available =
             CheckUpdatesPausingRadio(nullptr) == CustomOtaPolicy::CheckResult::kAvailable;
         const std::string version = CustomOtaPolicy::GetStableUpdateMetadata().version;
+        const std::string notes = CustomOtaPolicy::GetUpdateChanges();
 
-        Application::GetInstance().Schedule([this, available, version]() {
+        Application::GetInstance().Schedule([this, available, version, notes]() {
+            // Runs on the main loop while the LVGL task draws: every LVGL call
+            // below needs the display lock. Without it the check button update
+            // corrupted LVGL's redraw areas and the main loop spun forever.
+            DisplayLockGuard lock(this);
             SetOtaUpdateAvailable(available, version.c_str());
             ota_check_in_progress_ = false;
             if (ota_check_button_) lv_obj_clear_state(ota_check_button_, LV_STATE_DISABLED);
             if (ota_check_button_label_) lv_label_set_text(ota_check_button_label_, Lang::Strings::UI_CHECK);
+            // SetOtaUpdateAvailable enables the button only for a valid update.
+            if (available && ota_update_button_ && !lv_obj_has_state(ota_update_button_, LV_STATE_DISABLED)) {
+                ShowUpdateNotesDialog(version.c_str(), notes.c_str());
+            }
         });
     });
 }
@@ -4829,11 +5821,6 @@ void LcdDisplay::UpdateAnimeFaceRuntimeState() {
 namespace {
 // Screensaver layout in the S 480x320 canvas (B coordinates are converted by
 // the fnk_b_layout macros; glyph images are sized per board).
-constexpr int kSaverClockY = 44;
-constexpr float kSaverDriftX = 10.0f;
-constexpr float kSaverDriftY = 8.0f;
-constexpr double kSaverDriftPeriodX = 660.0;  // seconds
-constexpr double kSaverDriftPeriodY = 470.0;
 constexpr uint8_t kSaverBrightness = 20;      // %, never raises a lower user level
 const char* const kSaverWeekdays[] = {Lang::Strings::UI_WEEKDAY_SUNDAY, Lang::Strings::UI_WEEKDAY_MONDAY, Lang::Strings::UI_WEEKDAY_TUESDAY, Lang::Strings::UI_WEEKDAY_WEDNESDAY,
                                       Lang::Strings::UI_WEEKDAY_THURSDAY,     Lang::Strings::UI_WEEKDAY_FRIDAY,     Lang::Strings::UI_WEEKDAY_SATURDAY};
@@ -4843,7 +5830,7 @@ const char* const kSaverMonths[] = {Lang::Strings::UI_MONTH_1, Lang::Strings::UI
 // Glyph size in canvas units (B images are drawn at panel size).
 int SaverGlyphW(const lv_image_dsc_t* glyph) {
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
-    return glyph->header.w * 3 / 2;
+    return s_portrait ? glyph->header.w * 4 / 3 : glyph->header.w * 3 / 2;
 #else
     return glyph->header.w;
 #endif
@@ -4877,9 +5864,11 @@ lv_obj_t* SaverTransparent(lv_obj_t* parent, int x, int y, int w, int h) {
 }  // namespace
 
 void LcdDisplay::CreateScreensaver() {
+    // Always on black: the dark version of the theme, also in the light mode.
+    const ui_theme::Colours dark = ui_theme::Dark();
     saver_root_ = lv_obj_create(lv_layer_top());
     lv_obj_set_pos(saver_root_, 0, 0);
-    lv_obj_set_size(saver_root_, 480, 320);
+    lv_obj_set_size(saver_root_, LV_HOR_RES, LV_VER_RES);
     lv_obj_set_style_bg_color(saver_root_, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(saver_root_, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(saver_root_, 0, 0);
@@ -4890,17 +5879,17 @@ void LcdDisplay::CreateScreensaver() {
     // activity hook) instead of pressing a control underneath.
     lv_obj_add_flag(saver_root_, LV_OBJ_FLAG_CLICKABLE);
 
-    saver_content_ = SaverTransparent(saver_root_, 0, 0, 480, 320);
+    saver_content_ = SaverTransparent(saver_root_, 0, 0, LV_HOR_RES, LV_VER_RES);
     for (int i = 0; i < 5; ++i) {
         saver_clock_[i] = lv_image_create(saver_content_);
         lv_image_set_src(saver_clock_[i], SaverGlyph(0, i == 2 ? 10 : 0));
-        lv_obj_set_style_image_recolor(saver_clock_[i], i == 2 ? kAccent : kText, 0);
+        lv_obj_set_style_image_recolor(saver_clock_[i], i == 2 ? dark.accent : dark.text, 0);
         lv_obj_set_style_image_recolor_opa(saver_clock_[i], LV_OPA_COVER, 0);
     }
     saver_date_ = lv_label_create(saver_content_);
-    lv_obj_set_width(saver_date_, 480);
+    lv_obj_set_width(saver_date_, LV_HOR_RES);
     lv_obj_set_style_text_font(saver_date_, &font_noto_sans_radio_16_4, 0);
-    lv_obj_set_style_text_color(saver_date_, kMuted, 0);
+    lv_obj_set_style_text_color(saver_date_, dark.muted, 0);
     lv_obj_set_style_text_align(saver_date_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(saver_date_, "");
 
@@ -4908,69 +5897,522 @@ void LcdDisplay::CreateScreensaver() {
     for (int i = 0; i < 5; ++i) {
         saver_temp_[i] = lv_image_create(saver_content_);
         lv_image_set_src(saver_temp_[i], SaverGlyph(1, 0));
-        lv_obj_set_style_image_recolor(saver_temp_[i], kAccent, 0);
+        lv_obj_set_style_image_recolor(saver_temp_[i], dark.accent, 0);
         lv_obj_set_style_image_recolor_opa(saver_temp_[i], LV_OPA_COVER, 0);
         lv_obj_add_flag(saver_temp_[i], LV_OBJ_FLAG_HIDDEN);
     }
     saver_condition_ = lv_label_create(saver_content_);
-    lv_obj_set_width(saver_condition_, 440);
+    lv_obj_set_width(saver_condition_, LV_HOR_RES - 40);
     lv_label_set_long_mode(saver_condition_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(saver_condition_, &font_noto_sans_radio_16_4, 0);
-    lv_obj_set_style_text_color(saver_condition_, kText, 0);
+    lv_obj_set_style_text_color(saver_condition_, dark.text, 0);
     lv_obj_set_style_text_align(saver_condition_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(saver_condition_, "");
 
     // Source icons (same drawings as the navigation buttons), top right.
-    saver_radio_icon_ = SaverTransparent(saver_content_, 410, 14, 56, 40);
+    saver_radio_icon_ = SaverTransparent(saver_content_, LV_HOR_RES - 70, 14, 56, 40);
     {
         auto receiver = SaverBox(saver_radio_icon_, 12, 14, 32, 19, lv_color_black(), 4);
         lv_obj_set_style_border_width(receiver, 2, 0);
-        lv_obj_set_style_border_color(receiver, kAccent, 0);
-        SaverBox(saver_radio_icon_, 17, 5, 3, 9, kAccent);
-        SaverBox(saver_radio_icon_, 17, 19, 8, 9, kAccent, 4);
-        SaverBox(saver_radio_icon_, 29, 19, 10, 2, kAccent);
-        SaverBox(saver_radio_icon_, 29, 25, 10, 2, kAccent);
+        lv_obj_set_style_border_color(receiver, dark.accent, 0);
+        SaverBox(saver_radio_icon_, 17, 5, 3, 9, dark.accent);
+        SaverBox(saver_radio_icon_, 17, 19, 8, 9, dark.accent, 4);
+        SaverBox(saver_radio_icon_, 29, 19, 10, 2, dark.accent);
+        SaverBox(saver_radio_icon_, 29, 25, 10, 2, dark.accent);
     }
     lv_obj_add_flag(saver_radio_icon_, LV_OBJ_FLAG_HIDDEN);
-    saver_music_icon_ = SaverTransparent(saver_content_, 410, 14, 56, 40);
-    SaverBox(saver_music_icon_, 22, 7, 3, 19, kAccent);
-    SaverBox(saver_music_icon_, 38, 7, 3, 19, kAccent);
-    SaverBox(saver_music_icon_, 22, 7, 19, 4, kAccent);
-    SaverBox(saver_music_icon_, 15, 23, 10, 7, kAccent, 4);
-    SaverBox(saver_music_icon_, 31, 23, 10, 7, kAccent, 4);
+    saver_music_icon_ = SaverTransparent(saver_content_, LV_HOR_RES - 70, 14, 56, 40);
+    SaverBox(saver_music_icon_, 22, 7, 3, 19, dark.accent);
+    SaverBox(saver_music_icon_, 38, 7, 3, 19, dark.accent);
+    SaverBox(saver_music_icon_, 22, 7, 19, 4, dark.accent);
+    SaverBox(saver_music_icon_, 15, 23, 10, 7, dark.accent, 4);
+    SaverBox(saver_music_icon_, 31, 23, 10, 7, dark.accent, 4);
     lv_obj_add_flag(saver_music_icon_, LV_OBJ_FLAG_HIDDEN);
+
+    saver_flip_.Create(saver_root_, {dark.accent, dark.text, dark.muted, &font_noto_sans_basic_30_4,
+                                     &font_noto_sans_radio_16_4, &font_noto_sans_radio_14_4});
+    saver_flip_icon_ = SaverTransparent(saver_flip_.IconCard(), 0, 0, 58, 58);
+    lv_obj_center(saver_flip_icon_);
+    saver_style_ = Settings("display").GetInt("saver_style", 0) == 1 ? 1 : 0;
 
     lv_obj_add_flag(saver_root_, LV_OBJ_FLAG_HIDDEN);
 }
 
+namespace {
+constexpr int kNoteRowHeight = 50;
+
+// The pages of the second menu stand where the AI view is.
+int ExtraPageW() { return s_portrait ? 320 : 408; }
+int ExtraPageH() { return s_portrait ? 388 - s_cut : 276; }
+
+lv_obj_t* ExtraLabel(lv_obj_t* parent, const char* text, int x, int y, int w, lv_color_t color, const lv_font_t* font) {
+    auto object = lv_label_create(parent);
+    lv_label_set_text(object, text);
+    lv_obj_set_pos(object, x, y);
+    lv_obj_set_width(object, w);
+    lv_label_set_long_mode(object, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(object, font, 0);
+    lv_obj_set_style_text_color(object, color, 0);
+    return object;
+}
+
+// "Сегодня", "Завтра" or "14.12".
+std::string NoteDay(int64_t local, int64_t now) {
+    const int64_t ahead = notes_core::DayNumber(local) - notes_core::DayNumber(now);
+    if (ahead == 0) return Lang::Strings::UI_NOTE_TODAY;
+    if (ahead == 1) return Lang::Strings::UI_NOTE_TOMORROW;
+    const auto t = notes_core::ToDateTime(local);
+    char text[16];
+    snprintf(text, sizeof(text), "%02d.%02d", t.day, t.month);
+    return text;
+}
+}  // namespace
+
+void LcdDisplay::UpdateExtraUi() {
+    // LVGL task, every 250 ms: the service changes the notes on the main task.
+    auto& notes = NotesService::GetInstance();
+    const uint32_t ring_count = notes.RingCount();
+    if (ring_count != notes_ring_count_) {
+        notes_ring_count_ = ring_count;
+        RegisterDisplayActivity("NOTE");  // out of the screensaver, full brightness
+    }
+    const uint32_t generation = notes.Generation();
+    const bool changed = generation != notes_generation_;
+    notes_generation_ = generation;
+    if (changed) UpdateReminderWindow();
+    UpdateTimerPanel();
+    if (!extra_page_) return;
+    if (current_tab_index_ == 4) {
+        // "Tomorrow" becomes "today" at midnight.
+        if (changed || notes_day_ != notes_core::DayNumber(NotesService::LocalNow())) FillExtraPage();
+        return;
+    }
+    if (!text_list_requested_) text_list_requested_ = RequestTextFileList();
+    if (TextFileListGeneration() != text_list_generation_) FillExtraPage();
+}
+
+void LcdDisplay::ShowExtraPage(int tab_index) {
+    if (extra_page_) lv_obj_delete(extra_page_);
+    extra_page_ = nullptr;
+    if (tab_index < 4 || !ai_view_) return;
+    extra_page_ = lv_obj_create(lv_obj_get_parent(ai_view_));
+    // Where the AI view is.
+    lv_obj_set_pos(extra_page_, s_portrait ? 0 : 66, 38);
+    lv_obj_set_size(extra_page_, ExtraPageW(), ExtraPageH());
+    lv_obj_set_style_radius(extra_page_, 14, 0);
+    lv_obj_set_style_bg_color(extra_page_, kPanel2, 0);
+    lv_obj_set_style_bg_opa(extra_page_, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(extra_page_, 0, 0);
+    lv_obj_set_style_pad_all(extra_page_, 0, 0);
+    DisableScroll(extra_page_);
+    // The card may have changed: the list is read again every time.
+    if (tab_index == 5) text_list_requested_ = RequestTextFileList();
+    FillExtraPage();
+}
+
+void LcdDisplay::FillExtraPage() {
+    lv_obj_clean(extra_page_);
+    if (current_tab_index_ == 4) FillNotesPage();
+    else FillTextPage();
+}
+
+void LcdDisplay::ExtraPageHeader(const char* title, const char* side) {
+    ExtraLabel(extra_page_, title, 14, 9, ExtraPageW() - 120, kText, &font_noto_sans_radio_16_4);
+    auto object = ExtraLabel(extra_page_, side, ExtraPageW() - 104, 10, 90, kMuted, &font_noto_sans_radio_14_4);
+    lv_obj_set_style_text_align(object, LV_TEXT_ALIGN_RIGHT, 0);
+}
+
+void LcdDisplay::ExtraPageHint(const char* text) {
+    auto hint = ExtraLabel(extra_page_, text, 24, ExtraPageH() / 2 - 40, ExtraPageW() - 48, kMuted,
+                           &font_noto_sans_radio_16_4);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+}
+
+lv_obj_t* LcdDisplay::ExtraPageList() {
+    auto list = lv_obj_create(extra_page_);
+    lv_obj_set_pos(list, 8, 36);
+    lv_obj_set_size(list, ExtraPageW() - 10, ExtraPageH() - 42);
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_style_pad_all(list, 0, 0);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(list, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(list, kAccent, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(list, LV_OPA_70, LV_PART_SCROLLBAR);
+    return list;
+}
+
+lv_obj_t* LcdDisplay::ExtraPageRow(lv_obj_t* list, int index, int height) {
+    auto row = lv_obj_create(list);
+    lv_obj_set_pos(row, 0, index * (height + 5));
+    lv_obj_set_size(row, ExtraPageW() - 20, height);
+    lv_obj_set_style_radius(row, 10, 0);
+    lv_obj_set_style_bg_color(row, kCard, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    DisableScroll(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);  // drags scroll the list
+    return row;
+}
+
+void LcdDisplay::FillTextPage() {
+    // The files the assistant can read (folder /texts of the card).
+    text_list_generation_ = TextFileListGeneration();
+    const auto list = GetTextFileList();
+    const bool ready = list.state == TextFileList::State::kReady;
+    ExtraPageHeader(Lang::Strings::UI_TEXTS_TITLE, ready ? std::to_string(list.files.size()).c_str() : "");
+    if (!ready || list.files.empty()) {
+        ExtraPageHint(list.state == TextFileList::State::kLoading  ? Lang::Strings::UI_TEXTS_LOADING
+                      : list.state == TextFileList::State::kNoCard ? Lang::Strings::UI_TEXTS_NO_CARD
+                                                                   : Lang::Strings::UI_TEXTS_EMPTY);
+        return;
+    }
+    auto box = ExtraPageList();
+    for (size_t i = 0; i < list.files.size(); ++i) {
+        constexpr int kHeight = 36;
+        constexpr int kSizeW = 70;
+        const int row_w = ExtraPageW() - 20;
+        auto row = ExtraPageRow(box, static_cast<int>(i), kHeight);
+        auto name = ExtraLabel(row, list.files[i].name.c_str(), 12, 0, row_w - kSizeW - 30, kText,
+                               &font_noto_sans_radio_14_4);
+        // One line. Panel pixels (a style height): lv_obj_set_height is scaled on FNK0104B.
+        lv_obj_set_style_height(name, lv_font_get_line_height(&font_noto_sans_radio_14_4), 0);
+        lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
+        char size[24];
+        snprintf(size, sizeof(size), Lang::Strings::UI_TEXTS_SIZE_KB,
+                 static_cast<unsigned>((list.files[i].bytes + 1023) / 1024));
+        auto bytes = ExtraLabel(row, size, 0, 0, kSizeW, kMuted, &font_noto_sans_radio_14_4);
+        lv_obj_set_style_text_align(bytes, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_align(bytes, LV_ALIGN_RIGHT_MID, -12, 0);
+    }
+}
+
+void LcdDisplay::FillNotesPage() {
+    const int64_t now = NotesService::LocalNow();
+    notes_day_ = notes_core::DayNumber(now);
+    const auto notes = NotesService::GetInstance().GetNotes();
+    const lv_font_t* font16 = &font_noto_sans_radio_16_4;
+    const lv_font_t* font14 = &font_noto_sans_radio_14_4;
+    char text[48];
+    snprintf(text, sizeof(text), "%u / %u", static_cast<unsigned>(notes.size()),
+             static_cast<unsigned>(notes_core::kMaxNotes));
+    ExtraPageHeader(Lang::Strings::UI_NOTES_TITLE, text);
+    if (notes.empty()) {
+        ExtraPageHint(Lang::Strings::UI_NOTES_EMPTY);
+        return;
+    }
+    auto list = ExtraPageList();
+    const int row_w = ExtraPageW() - 20;
+    const int time_w = s_portrait ? 102 : 116;  // "ежедневно" on both panels
+    for (size_t i = 0; i < notes.size(); ++i) {
+        const auto& note = notes[i];
+        auto row = ExtraPageRow(list, static_cast<int>(i), kNoteRowHeight);
+        const bool timed = note.kind != notes_core::Kind::kList;
+        if (timed) {
+            const int minute = note.kind == notes_core::Kind::kDaily ? note.minute
+                                                                     : static_cast<int>(note.due / 60 % 1440);
+            snprintf(text, sizeof(text), "%02d:%02d", minute / 60, minute % 60);
+            ExtraLabel(row, text, 10, 6, time_w - 12, note.done ? kMuted : kAccent, font16);
+            const std::string day = note.done                                   ? Lang::Strings::UI_NOTE_DONE
+                                    : note.kind == notes_core::Kind::kDaily ? Lang::Strings::UI_NOTE_DAILY
+                                                                            : NoteDay(note.due, now);
+            ExtraLabel(row, day.c_str(), 10, 28, time_w - 12, kMuted, font14);
+        }
+        // Up to two lines, centred on the row.
+        const int text_x = timed ? time_w : 12;
+        auto body = ExtraLabel(row, note.text.c_str(), text_x, 0, row_w - text_x - 52, note.done ? kMuted : kText,
+                               font14);
+        // Panel pixels (a style height): lv_obj_set_height is scaled on FNK0104B.
+        lv_obj_set_style_max_height(body, 2 * lv_font_get_line_height(font14) + lv_obj_get_style_text_line_space(body, LV_PART_MAIN), 0);
+        lv_obj_align(body, LV_ALIGN_LEFT_MID, text_x, 0);
+
+        auto remove = MakeButton(row, MATERIAL_SYMBOLS_DELETE, 42, 40, kCardHi);
+        lv_obj_align(remove, LV_ALIGN_RIGHT_MID, -5, 0);
+        lv_obj_set_style_text_font(lv_obj_get_child(remove, 0), &BUILTIN_ICON_FONT, 0);
+        lv_obj_set_user_data(remove, reinterpret_cast<void*>(static_cast<intptr_t>(note.id)));
+        lv_obj_add_event_cb(remove, [](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            auto target = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+            self->note_to_delete_ = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target)));
+            for (const auto& note : NotesService::GetInstance().GetNotes()) {
+                if (note.id != self->note_to_delete_) continue;
+                std::string name = notes_core::Cut(note.text, 24);
+                if (name.size() < note.text.size()) name += "...";
+                char message[160];
+                snprintf(message, sizeof(message), Lang::Strings::UI_NOTE_DELETE_CONFIRM, name.c_str());
+                self->ShowRestartDialog(message, &LcdDisplay::DeleteChosenNote, nullptr);
+            }
+        }, LV_EVENT_CLICKED, this);
+    }
+}
+
+void LcdDisplay::UpdateTimerPanel() {
+    const auto timer = NotesService::GetInstance().GetTimer();
+    if (timer.remaining == timer_shown_) return;
+    const bool started = timer_shown_ == 0;
+    timer_shown_ = timer.remaining;
+    if (timer.remaining == 0) {
+        if (timer_panel_) lv_obj_add_flag(timer_panel_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    const int width = s_portrait ? 160 : 144;
+    const int height = s_portrait ? 130 : 136;
+    if (!timer_panel_) {
+        if (!weather_card_) return;
+        timer_panel_ = lv_obj_create(weather_card_);
+        lv_obj_set_pos(timer_panel_, 0, 0);
+        lv_obj_set_size(timer_panel_, width, height);
+        lv_obj_set_style_radius(timer_panel_, 14, 0);
+        lv_obj_set_style_bg_color(timer_panel_, kPanel2, 0);
+        lv_obj_set_style_bg_opa(timer_panel_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(timer_panel_, 0, 0);
+        lv_obj_set_style_pad_all(timer_panel_, 0, 0);
+        DisableScroll(timer_panel_);
+        lv_obj_add_flag(timer_panel_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(timer_panel_, [](lv_event_t* e) {
+            static_cast<LcdDisplay*>(lv_event_get_user_data(e))
+                ->ShowRestartDialog(Lang::Strings::UI_TIMER_STOP_CONFIRM, &LcdDisplay::StopTimer, nullptr);
+        }, LV_EVENT_CLICKED, this);
+        timer_name_label_ = ExtraLabel(timer_panel_, "", 8, 12, width - 16, kMuted, &font_noto_sans_radio_16_4);
+        lv_obj_set_style_text_align(timer_name_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(timer_name_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        timer_time_label_ = ExtraLabel(timer_panel_, "", 2, 44, width - 4, kAccent, &font_noto_sans_basic_30_4);
+        lv_obj_set_style_text_align(timer_time_label_, LV_TEXT_ALIGN_CENTER, 0);
+        timer_bar_ = lv_bar_create(timer_panel_);
+        lv_obj_set_pos(timer_bar_, 14, 98);
+        lv_obj_set_size(timer_bar_, width - 28, 6);
+        lv_obj_set_style_bg_color(timer_bar_, kCardHi, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(timer_bar_, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(timer_bar_, kAccent, LV_PART_INDICATOR);
+        lv_obj_remove_flag(timer_bar_, LV_OBJ_FLAG_CLICKABLE);
+    }
+    if (started) lv_obj_remove_flag(timer_panel_, LV_OBJ_FLAG_HIDDEN);
+    const char* name = timer.name.empty() ? Lang::Strings::UI_TIMER : timer.name.c_str();
+    if (std::strcmp(lv_label_get_text(timer_name_label_), name) != 0) lv_label_set_text(timer_name_label_, name);
+    lv_label_set_text(timer_time_label_, notes_core::Duration(timer.remaining).c_str());
+    lv_bar_set_range(timer_bar_, 0, timer.total);
+    lv_bar_set_value(timer_bar_, timer.remaining, LV_ANIM_OFF);
+}
+
+void LcdDisplay::StopTimer() {
+    CloseAvatarDialog();
+    NotesService::GetInstance().StopTimerAsync();
+}
+
+void LcdDisplay::DeleteChosenNote() {
+    CloseAvatarDialog();
+    NotesService::GetInstance().RemoveAsync(note_to_delete_);
+}
+
+void LcdDisplay::UpdateReminderWindow() {
+    const auto reminder = NotesService::GetInstance().GetReminder();
+    if (reminder_window_) {
+        lv_obj_delete(reminder_window_);
+        reminder_window_ = nullptr;
+    }
+    reminder_id_ = reminder.id;
+    if (reminder.id == 0) return;
+
+    reminder_window_ = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(reminder_window_, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_style_bg_color(reminder_window_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(reminder_window_, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(reminder_window_, 0, 0);
+    lv_obj_set_style_radius(reminder_window_, 0, 0);
+    lv_obj_set_style_pad_all(reminder_window_, 0, 0);
+    lv_obj_add_flag(reminder_window_, LV_OBJ_FLAG_CLICKABLE);
+    DisableScroll(reminder_window_);
+
+    const int32_t card_w = std::min<int32_t>(400, LV_HOR_RES - 20);
+    constexpr int32_t kCardH = 230;
+    lv_obj_t* card = lv_obj_create(reminder_window_);
+    lv_obj_set_size(card, card_w, kCardH);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, kCard, 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_border_color(card, kAccent, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    DisableScroll(card);
+
+    char text[48];
+    snprintf(text, sizeof(text), "%02d:%02d", reminder.minute / 60, reminder.minute % 60);
+    const bool timer = reminder.id == NotesService::kTimerId;
+    lv_obj_t* time = lv_label_create(card);
+    lv_label_set_text(time, timer ? notes_core::Duration(reminder.duration).c_str() : text);
+    lv_obj_set_style_text_font(time, &font_noto_sans_basic_30_4, 0);
+    lv_obj_set_style_text_color(time, kAccent, 0);
+    lv_obj_align(time, LV_ALIGN_TOP_LEFT, 16, 10);
+
+    std::string side = timer              ? Lang::Strings::UI_TIMER
+                       : reminder.missed ? Lang::Strings::UI_NOTE_MISSED
+                       : reminder.daily ? Lang::Strings::UI_NOTE_DAILY
+                                        : "";
+    if (reminder.more > 0) side += (side.empty() ? "+" : "   +") + std::to_string(reminder.more);
+    lv_obj_t* note = lv_label_create(card);
+    lv_label_set_text(note, side.c_str());
+    lv_obj_set_style_text_font(note, &font_noto_sans_radio_14_4, 0);
+    lv_obj_set_style_text_color(note, kMuted, 0);
+    lv_obj_align(note, LV_ALIGN_TOP_RIGHT, -16, 20);
+
+    // The text scrolls when it is longer than the card.
+    lv_obj_t* body = lv_obj_create(card);
+    lv_obj_set_pos(body, 14, 56);
+    lv_obj_set_size(body, card_w - 32, 104);
+    lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(body, 0, 0);
+    lv_obj_set_style_pad_all(body, 0, 0);
+    lv_obj_set_scroll_dir(body, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(body, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(body, kAccent, LV_PART_SCROLLBAR);
+    lv_obj_t* label = lv_label_create(body);
+    lv_obj_set_width(label, card_w - 42);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    std::string message = reminder.text;
+    if (timer) message = Lang::Strings::UI_TIMER_DONE + (message.empty() ? message : "\n" + message);
+    lv_label_set_text(label, message.c_str());
+    lv_obj_set_style_text_font(label, &font_noto_sans_radio_16_4, 0);
+    lv_obj_set_style_text_color(label, kText, 0);
+
+    auto make_button = [this, card, card_w, timer](const char* caption, bool ok) {
+        lv_obj_t* button = lv_btn_create(card);
+        lv_obj_set_size(button, timer ? card_w - 32 : (card_w - 48) / 2, 46);
+        lv_obj_align(button, ok ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, ok ? -14 : 14, -12);
+        lv_obj_set_style_bg_color(button, ok ? kAccent : kCardHi, 0);
+        lv_obj_set_style_radius(button, 8, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_t* name = lv_label_create(button);
+        lv_label_set_text(name, caption);
+        lv_obj_set_style_text_font(name, &font_noto_sans_radio_16_4, 0);
+        lv_obj_set_style_text_color(name, ok ? kOnAccent : kText, 0);
+        lv_obj_center(name);
+        // The window closes with the next update, when the service has done it.
+        lv_obj_add_event_cb(button, ok ? +[](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            NotesService::GetInstance().DismissAsync(self->reminder_id_);
+        } : +[](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            NotesService::GetInstance().RemoveAsync(self->reminder_id_);
+        }, LV_EVENT_CLICKED, this);
+    };
+    if (!timer) make_button(Lang::Strings::UI_NOTE_DELETE, false);
+    make_button(Lang::Strings::UI_OK, true);
+}
+
+void LcdDisplay::SelectScreensaver(int style) {
+    // LVGL task (a click); the next screensaver uses it.
+    if (style != saver_style_) {
+        saver_style_ = style;
+        Settings("display", true).SetInt("saver_style", style);
+        ESP_LOGI(TAG, "SCREENSAVER style=%d", style + 1);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!saver_style_buttons_[i]) continue;
+        const bool selected = i == saver_style_;
+        lv_obj_set_style_bg_color(saver_style_buttons_[i], selected ? kAccent : kCardHi, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(saver_style_buttons_[i], 0), selected ? kOnAccent : kText, 0);
+    }
+}
+
 void LcdDisplay::ShowScreensaver() {
     if (saver_root_ == nullptr || saver_active_) return;
+    // Nothing pulses under the screensaver; the next indicator update after
+    // it restarts the pulse of whatever plays.
+    SetNavPulse(nav_icon_boxes_[0], false, false);
+    SetNavPulse(nav_icon_boxes_[1], false, false);
+    SetNavPulse(nav_gen_icon_, false, true);
+    nav_media_active_mask_ = -1;
     if (quick_settings_open_) ToggleQuickSettings();
     saver_active_ = true;
     saver_panel_off_ = false;
     saver_shown_ms_ = lv_tick_get();
     saver_minute_key_ = -1;
     saver_weather_generation_ = UINT32_MAX;
+    lv_obj_set_flag(saver_content_, LV_OBJ_FLAG_HIDDEN, saver_style_ == 1);
+    lv_obj_set_flag(saver_flip_.Root(), LV_OBJ_FLAG_HIDDEN, saver_style_ != 1);
+    // The playing source belongs to the shown one; over the flip clock it
+    // stays in the strip above the cards.
+    for (auto icon : {saver_radio_icon_, saver_music_icon_}) {
+        lv_obj_set_parent(icon, saver_style_ == 1 ? saver_flip_.Root() : saver_content_);
+        lv_obj_set_pos(icon, LV_HOR_RES - 70, saver_style_ == 1 && !s_portrait ? 3 : 14);
+    }
     UpdateScreensaver(true);
+    if (saver_style_ == 1) saver_flip_.Start();
     lv_obj_move_foreground(saver_root_);
     lv_obj_remove_flag(saver_root_, LV_OBJ_FLAG_HIDDEN);
+    // A reminder nobody has closed yet stays in sight, only dimmed.
+    if (reminder_window_) lv_obj_move_foreground(reminder_window_);
     // The face animation is hidden under the saver: stop redrawing it.
     if (anime_face_timer_) lv_timer_pause(anime_face_timer_);
     if (auto backlight = Board::GetInstance().GetBacklight()) {
         if (backlight->brightness() > kSaverBrightness) backlight->SetBrightness(kSaverBrightness, false);
     }
     auto_brightness_dimmed_ = true;
-    ESP_LOGI(TAG, "SCREENSAVER shown");
+    ESP_LOGI(TAG, "SCREENSAVER shown style=%d", saver_style_ + 1);
 }
 
 void LcdDisplay::HideScreensaver() {
     if (saver_root_ == nullptr || !saver_active_) return;
     saver_active_ = false;
     saver_panel_off_ = false;
+    saver_flip_.Stop();
     lv_obj_add_flag(saver_root_, LV_OBJ_FLAG_HIDDEN);
-    if (anime_face_timer_) lv_timer_resume(anime_face_timer_);
+    if (anime_face_timer_ && !weather_page_) lv_timer_resume(anime_face_timer_);
     top_clock_minute_key_ = -1;
     ESP_LOGI(TAG, "SCREENSAVER hidden");
+}
+
+void LcdDisplay::DrawSaverTimer(const std::string& time, const char* name, int32_t height) {
+    // Panel pixels: the digits of the clock scaled down to the size of the
+    // temperature, or to the place there is, and the name under them.
+    const lv_font_t* font = &font_noto_sans_radio_16_4;
+    constexpr int32_t kGap = 4;
+    const int32_t width = lv_obj_get_width(saver_root_);
+    if (!saver_timer_) {
+        saver_timer_ = SaverTransparent(saver_root_, 0, 0, 1, 1);
+        lv_obj_remove_flag(saver_timer_, LV_OBJ_FLAG_CLICKABLE);
+        const lv_color_t accent = lv_obj_get_style_image_recolor(saver_temp_[0], LV_PART_MAIN);
+        for (auto& digit : saver_timer_digits_) {
+            digit = lv_image_create(saver_timer_);
+            lv_image_set_pivot(digit, 0, 0);
+            lv_obj_set_style_image_recolor(digit, accent, 0);
+            lv_obj_set_style_image_recolor_opa(digit, LV_OPA_COVER, 0);
+        }
+        saver_timer_name_ = lv_label_create(saver_timer_);
+        lv_label_set_long_mode(saver_timer_name_, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(saver_timer_name_, font, 0);
+        lv_obj_set_style_text_color(saver_timer_name_, ui_theme::Dark().text, 0);
+        lv_obj_set_style_text_align(saver_timer_name_, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    const int32_t line = lv_font_get_line_height(font);
+    const int32_t glyph_h = SaverGlyph(0, 0)->header.h;
+    const int32_t digit_h = std::min<int32_t>(SaverGlyph(1, 0)->header.h, height == INT32_MAX ? height : height - line - kGap);
+    int32_t natural_w = 0;
+    for (char c : time) natural_w += SaverGlyph(0, c == ':' ? 10 : c - '0')->header.w;
+    const int32_t scale =
+        std::min<int32_t>(digit_h * LV_SCALE_NONE / glyph_h, (width - 24) * LV_SCALE_NONE / natural_w);
+    int32_t x = (width - natural_w * scale / LV_SCALE_NONE) / 2;
+    for (size_t i = 0; i < std::size(saver_timer_digits_); ++i) {
+        lv_obj_set_flag(saver_timer_digits_[i], LV_OBJ_FLAG_HIDDEN, i >= time.size());
+        if (i >= time.size()) continue;
+        const lv_image_dsc_t* glyph = SaverGlyph(0, time[i] == ':' ? 10 : time[i] - '0');
+        lv_image_set_src(saver_timer_digits_[i], glyph);
+        lv_image_set_scale(saver_timer_digits_[i], scale);
+        lv_obj_set_x(saver_timer_digits_[i], x);
+        x += glyph->header.w * scale / LV_SCALE_NONE;
+    }
+    lv_obj_set_style_width(saver_timer_, width, 0);
+    lv_obj_set_style_height(saver_timer_, digit_h + kGap + line, 0);
+    lv_obj_set_style_width(saver_timer_name_, width - 24, 0);
+    lv_obj_set_style_height(saver_timer_name_, line, 0);
+    lv_obj_set_x(saver_timer_name_, 12);
+    lv_obj_set_y(saver_timer_name_, digit_h + kGap);
+    if (std::strcmp(lv_label_get_text(saver_timer_name_), name) != 0) lv_label_set_text(saver_timer_name_, name);
+    lv_obj_remove_flag(saver_timer_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void LcdDisplay::UpdateScreensaver(bool force) {
@@ -4980,35 +6422,6 @@ void LcdDisplay::UpdateScreensaver(bool force) {
     TimeOffset::ToLocalTime(now, &local);
     const bool time_valid = local.tm_year >= 2025 - 1900;
     const int minute_key = time_valid ? local.tm_yday * 1440 + local.tm_hour * 60 + local.tm_min : -2;
-    const int clock_h = SaverGlyphH(SaverGlyph(0, 0));
-    if (force || minute_key != saver_minute_key_) {
-        saver_minute_key_ = minute_key;
-        const int glyphs[5] = {time_valid ? local.tm_hour / 10 : 0, time_valid ? local.tm_hour % 10 : 0, 10,
-                               time_valid ? local.tm_min / 10 : 0, time_valid ? local.tm_min % 10 : 0};
-        int total = 0;
-        for (int i = 0; i < 5; ++i) total += SaverGlyphW(SaverGlyph(0, glyphs[i]));
-        int x = (480 - total) / 2;
-        for (int i = 0; i < 5; ++i) {
-            const lv_image_dsc_t* glyph = SaverGlyph(0, glyphs[i]);
-            lv_image_set_src(saver_clock_[i], glyph);
-            lv_obj_set_pos(saver_clock_[i], x, kSaverClockY);
-            lv_obj_set_style_opa(saver_clock_[i], time_valid || i == 2 ? LV_OPA_COVER : LV_OPA_30, 0);
-            x += SaverGlyphW(glyph);
-        }
-        char date[64] = "";
-        if (time_valid) {
-            snprintf(date, sizeof(date), "%s, %d %s", kSaverWeekdays[local.tm_wday % 7], local.tm_mday,
-                     kSaverMonths[local.tm_mon % 12]);
-        }
-        lv_label_set_text(saver_date_, date);
-        lv_obj_set_pos(saver_date_, 0, kSaverClockY + clock_h + 10);
-    }
-
-    // Slow drift against burn-in: about one pixel every ten seconds.
-    const double seconds = static_cast<double>(now % 86400);
-    const int shift_x = static_cast<int>(lround(kSaverDriftX * sin(seconds * 6.283185307 / kSaverDriftPeriodX)));
-    const int shift_y = static_cast<int>(lround(kSaverDriftY * sin(seconds * 6.283185307 / kSaverDriftPeriodY + 1.0)));
-    lv_obj_set_pos(saver_content_, shift_x, shift_y);
 
     // Playing source (not on pause): radio, or a note for SD / online music.
     auto& radio = InternetRadioPlayer::GetInstance();
@@ -5020,10 +6433,110 @@ void LcdDisplay::UpdateScreensaver(bool force) {
     if (music_playing) lv_obj_remove_flag(saver_music_icon_, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(saver_music_icon_, LV_OBJ_FLAG_HIDDEN);
 
+    // A running timer takes the place of the weather.
+    const auto timer = NotesService::GetInstance().GetTimer();
+    const std::string timer_text = timer.remaining > 0 ? notes_core::Duration(timer.remaining) : "";
+    const char* timer_name = timer.name.empty() ? Lang::Strings::UI_TIMER : timer.name.c_str();
+    const bool timer_changed = force || timer_text != saver_timer_text_;
+    if (timer_changed) {
+        saver_timer_text_ = timer_text;
+        if (timer_text.empty()) {
+            if (saver_timer_) lv_obj_add_flag(saver_timer_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(saver_condition_, LV_OBJ_FLAG_HIDDEN);
+            saver_weather_generation_ = UINT32_MAX;  // the weather comes back
+        }
+    }
+
+    if (saver_style_ == 1) {  // the cards follow the time by themselves
+        char date[48] = "";
+        if (time_valid) {
+            static const char* const kShortDays[] = {Lang::Strings::UI_DAY_SHORT_SUN, Lang::Strings::UI_DAY_SHORT_MON,
+                                                     Lang::Strings::UI_DAY_SHORT_TUE, Lang::Strings::UI_DAY_SHORT_WED,
+                                                     Lang::Strings::UI_DAY_SHORT_THU, Lang::Strings::UI_DAY_SHORT_FRI,
+                                                     Lang::Strings::UI_DAY_SHORT_SAT};
+            snprintf(date, sizeof(date), "%s, %d %s", kShortDays[local.tm_wday % 7], local.tm_mday,
+                     kSaverMonths[local.tm_mon % 12]);
+        }
+        if (force || minute_key != saver_minute_key_) saver_flip_.SetDate(date);
+        saver_minute_key_ = minute_key;
+
+        if (!timer_text.empty()) {
+            if (!timer_changed) return;
+            saver_flip_.HideWeather();
+            DrawSaverTimer(timer_text, timer_name, saver_flip_.WeatherHeight());
+            lv_obj_set_y(saver_timer_, saver_flip_.WeatherY());
+            return;
+        }
+
+        const auto data = WeatherService::GetInstance().GetSnapshot();
+        if (!force && data.generation == saver_weather_generation_) return;
+        saver_weather_generation_ = data.generation;
+        if (!data.valid) {
+            saver_flip_.HideWeather();
+            return;
+        }
+        DrawWeatherIcon(saver_flip_icon_, WeatherService::IconForCode(data.current.weather_code), true,
+                        !data.current.is_day, FlipClock::CardColour(), false);
+        saver_flip_.SetWeather(static_cast<int>(std::lround(data.current.temperature)),
+                               WeatherService::DescriptionForCode(data.current.weather_code, data.current.is_day),
+                               WeatherService::GetInstance().GetLocation().name.c_str());
+        return;
+    }
+
+    // Portrait: the clock is drawn smaller (the four digits are wider than
+    // the panel); the images scale from their top-left corner.
+    const int clock_scale = s_short ? 243 : s_portrait ? 216 : LV_SCALE_NONE;
+    const int clock_h = SaverGlyphH(SaverGlyph(0, 0)) * clock_scale / LV_SCALE_NONE;
+    const int temp_h = SaverGlyphH(SaverGlyph(1, 0));
+    int condition_h = lv_font_get_line_height(&font_noto_sans_radio_16_4);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    condition_h = condition_h * 4 / 3;  // panel pixels to canvas units
+#endif
+    // The clock, the date, the weather and the sky are centred as one block.
+    const int weather_space = 46;
+    const int condition_space = 12;
+    const int clock_y =
+        (static_cast<int>(LV_VER_RES) - (clock_h + weather_space + temp_h + condition_space + condition_h)) / 2;
+    if (force || minute_key != saver_minute_key_) {
+        saver_minute_key_ = minute_key;
+        const int glyphs[5] = {time_valid ? local.tm_hour / 10 : 0, time_valid ? local.tm_hour % 10 : 0, 10,
+                               time_valid ? local.tm_min / 10 : 0, time_valid ? local.tm_min % 10 : 0};
+        int total = 0;
+        for (int i = 0; i < 5; ++i) total += SaverGlyphW(SaverGlyph(0, glyphs[i])) * clock_scale / LV_SCALE_NONE;
+        int x = (static_cast<int>(LV_HOR_RES) - total) / 2;
+        for (int i = 0; i < 5; ++i) {
+            const lv_image_dsc_t* glyph = SaverGlyph(0, glyphs[i]);
+            lv_image_set_src(saver_clock_[i], glyph);
+            if (s_portrait) {
+                lv_image_set_pivot(saver_clock_[i], 0, 0);
+                lv_image_set_scale(saver_clock_[i], clock_scale);
+            }
+            lv_obj_set_pos(saver_clock_[i], x, clock_y);
+            lv_obj_set_style_opa(saver_clock_[i], time_valid || i == 2 ? LV_OPA_COVER : LV_OPA_30, 0);
+            x += SaverGlyphW(glyph) * clock_scale / LV_SCALE_NONE;
+        }
+        char date[64] = "";
+        if (time_valid) {
+            snprintf(date, sizeof(date), "%s, %d %s", kSaverWeekdays[local.tm_wday % 7], local.tm_mday,
+                     kSaverMonths[local.tm_mon % 12]);
+        }
+        lv_label_set_text(saver_date_, date);
+        lv_obj_set_pos(saver_date_, 0, clock_y + clock_h + 10);
+    }
+    const int weather_y = clock_y + clock_h + weather_space;
+    if (!timer_text.empty()) {
+        if (!timer_changed) return;
+        lv_obj_clean(saver_weather_icon_);
+        for (auto glyph : saver_temp_) lv_obj_add_flag(glyph, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(saver_condition_, LV_OBJ_FLAG_HIDDEN);
+        DrawSaverTimer(timer_text, timer_name, INT32_MAX);
+        lv_obj_set_pos(saver_timer_, 0, weather_y);
+        return;
+    }
+
     const auto data = WeatherService::GetInstance().GetSnapshot();
     if (!force && data.generation == saver_weather_generation_) return;
     saver_weather_generation_ = data.generation;
-    const int weather_y = kSaverClockY + clock_h + 46;
     // Weather row: icon + large temperature, centred as a group.
     int indexes[5];
     int count = 0;
@@ -5045,13 +6558,12 @@ void LcdDisplay::UpdateScreensaver(bool force) {
     indexes[count++] = 12;
     int temp_w = 0;
     for (int i = 0; i < count; ++i) temp_w += SaverGlyphW(SaverGlyph(1, indexes[i]));
-    const int temp_h = SaverGlyphH(SaverGlyph(1, 0));
     const int group_w = 58 + 14 + temp_w;
-    int x = (480 - group_w) / 2;
+    int x = (static_cast<int>(LV_HOR_RES) - group_w) / 2;
     lv_obj_set_pos(saver_weather_icon_, x, weather_y + (temp_h - 58) / 2);
     if (data.valid) {
         DrawWeatherIcon(saver_weather_icon_, WeatherService::IconForCode(data.current.weather_code), true,
-                        !data.current.is_day);
+                        !data.current.is_day, lv_color_black(), false);
     } else {
         lv_obj_clean(saver_weather_icon_);
     }
@@ -5073,40 +6585,227 @@ void LcdDisplay::UpdateScreensaver(bool force) {
     const auto location = WeatherService::GetInstance().GetLocation();
     if (data.valid && !location.name.empty()) condition += " · " + location.name;
     lv_label_set_text(saver_condition_, condition.c_str());
-    lv_obj_set_pos(saver_condition_, 20, weather_y + temp_h + 12);
+    lv_obj_set_pos(saver_condition_, 20, weather_y + temp_h + condition_space);
 }
 
 void LcdDisplay::SelectTheme(int index) {
-    // The colours are read once at start, so a change needs a restart: ask first.
-    if (index == ui_theme::ActiveIndex() || index < 0 || index >= ui_theme::kCount || avatar_dialog_ != nullptr) return;
-    theme_pending_ = index;
-    char text[160];
-    snprintf(text, sizeof(text), Lang::Strings::UI_THEME_CONFIRM, ui_theme::kThemes[index].name);
-    ShowRestartDialog(text, &LcdDisplay::ApplyTheme, nullptr);
+    // LVGL task (a click): applied at once, like dark/light.
+    if (index == ui_theme::ActiveIndex() || index < 0 || index >= ui_theme::kCount) return;
+    Settings("display", true).SetInt("ui_theme_v2", index);
+    ESP_LOGI(TAG, "THEME_CHANGE to=%d", index);
+    ApplyPalette(index, ui_theme::IsLight());
+    RefreshThemeChoice();
+    RefreshThemeModeChoice();
 }
 
-void LcdDisplay::ApplyTheme() {
-    const int index = theme_pending_;
-    CloseAvatarDialog();
-    {
-        Settings settings("display", true);
-        settings.SetInt("ui_theme_v2", index);
+void LcdDisplay::RefreshThemeChoice() {
+    const int active = ui_theme::ActiveIndex();
+    for (int i = 0; i < 4; ++i) {
+        lv_obj_t* button = settings_theme_buttons_[i];
+        if (!button) continue;
+        lv_obj_set_style_bg_color(button, i == active ? kAccent : kCardHi, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(button, 0), i == active ? kOnAccent : kText, 0);
     }
-    ESP_LOGI(TAG, "THEME_CHANGE to=%d; rebooting", index);
-    Application::GetInstance().Schedule([]() {
-        vTaskDelay(pdMS_TO_TICKS(300));
-        Application::GetInstance().Reboot();
-    });
 }
 
 void LcdDisplay::SelectAvatar(bool neon) {
-    // The avatar is built once at start, so a change needs a restart: ask first.
-    if (neon == avatar_neon_ || avatar_dialog_ != nullptr) return;
+    // Applied at once: the face is rebuilt in place.
+    if (neon == avatar_neon_) return;
     avatar_pending_neon_ = neon;
-    char text[160];
-    snprintf(text, sizeof(text), Lang::Strings::UI_AVATAR_CONFIRM,
-             neon ? Lang::Strings::UI_AVATAR_NEON : Lang::Strings::UI_AVATAR_ANIME);
-    ShowRestartDialog(text, &LcdDisplay::ApplyAvatar, nullptr);
+    ApplyAvatar();
+}
+
+namespace {
+struct ColourSwap {
+    const lv_color_t* from;
+    const lv_color_t* to;
+    const lv_obj_t* skip;  // a subtree left as it is
+};
+
+constexpr lv_style_prop_t kColourProps[] = {
+    LV_STYLE_BG_COLOR,     LV_STYLE_BG_GRAD_COLOR,     LV_STYLE_BORDER_COLOR, LV_STYLE_OUTLINE_COLOR,
+    LV_STYLE_SHADOW_COLOR, LV_STYLE_TEXT_COLOR,        LV_STYLE_LINE_COLOR,   LV_STYLE_ARC_COLOR,
+    LV_STYLE_IMAGE_RECOLOR, LV_STYLE_BG_IMAGE_RECOLOR,
+};
+
+lv_obj_tree_walk_res_t SwapObjectColours(lv_obj_t* obj, void* user_data) {
+    auto& swap = *static_cast<ColourSwap*>(user_data);
+    if (obj == swap.skip) return LV_OBJ_TREE_WALK_SKIP_CHILDREN;
+    // Palette colours are set per object (local styles, owned by the object);
+    // shared styles come from LVGL's default theme and are read-only.
+    for (uint32_t i = 0; i < obj->style_cnt; ++i) {
+        if (!obj->styles[i].is_local || obj->styles[i].style == nullptr) continue;
+        auto* style = const_cast<lv_style_t*>(obj->styles[i].style);
+        for (lv_style_prop_t prop : kColourProps) {
+            lv_style_value_t value;
+            if (lv_style_get_prop(style, prop, &value) != LV_STYLE_RES_FOUND) continue;
+            for (int role = 0; role < ui_theme::kRoleCount; ++role) {
+                if (lv_color_eq(value.color, swap.from[role])) {
+                    value.color = swap.to[role];
+                    lv_style_set_prop(style, prop, value);
+                    break;
+                }
+            }
+        }
+    }
+    return LV_OBJ_TREE_WALK_NEXT;
+}
+}  // namespace
+
+void LcdDisplay::ApplyLightMode(bool light) {
+    if (light == ui_theme::IsLight()) return;
+    ApplyPalette(ui_theme::ActiveIndex(), light);
+}
+
+void LcdDisplay::ApplyPalette(int index, bool light) {
+    // LVGL task (or under the display lock). Every colour of the old palette
+    // on screen becomes the same role of the new one; colours outside the
+    // palette (the AI face, the screensaver, dialogs) stay as they are.
+    if (index == ui_theme::ActiveIndex() && light == ui_theme::IsLight()) return;
+    const ui_theme::Colours from = ui_theme::Active();
+    const ui_theme::Colours dark_from = ui_theme::Dark();
+    ui_theme::Select(index, light);
+    const ui_theme::Colours to = ui_theme::Active();
+    const ui_theme::Colours dark_to = ui_theme::Dark();
+    // The screensaver keeps the dark version: it follows only the theme.
+    ColourSwap swap{reinterpret_cast<const lv_color_t*>(&from), reinterpret_cast<const lv_color_t*>(&to), saver_root_};
+    lv_obj_tree_walk(lv_screen_active(), SwapObjectColours, &swap);
+    lv_obj_tree_walk(lv_layer_top(), SwapObjectColours, &swap);
+    if (saver_root_ != nullptr) {
+        ColourSwap saver{reinterpret_cast<const lv_color_t*>(&dark_from), reinterpret_cast<const lv_color_t*>(&dark_to),
+                         nullptr};
+        lv_obj_tree_walk(saver_root_, SwapObjectColours, &saver);
+    }
+    lv_obj_report_style_change(nullptr);
+    lv_obj_invalidate(lv_screen_active());
+    lv_obj_invalidate(lv_layer_top());
+    ApplyFnkChrome();  // the shared button text style is not swapped by value
+    ApplyAiPanelColours();
+    // Drawn icons pick their shades for the background: draw them again.
+    weather_generation_ = UINT32_MAX;
+    anime_face_.OnThemeChanged();
+    ESP_LOGI(TAG, "THEME_PALETTE theme=%d light=%d", index, light ? 1 : 0);
+}
+
+namespace {
+// LVGL's default theme gives every button white text, which the labels in it
+// (radio, music and Audius rows, many settings buttons) inherit. A theme on
+// top of it adds one shared style with the FNK text colour to every button;
+// ApplyFnkChrome() recolours that style when the palette changes.
+lv_style_t g_fnk_button_text;
+lv_theme_t g_fnk_theme;
+
+void AddFnkButtonText(lv_obj_t* obj) {
+    if (!lv_obj_check_type(obj, &lv_button_class)) return;
+    lv_obj_remove_style(obj, &g_fnk_button_text, 0);  // never twice
+    lv_obj_add_style(obj, &g_fnk_button_text, 0);
+}
+
+void FnkThemeApply(lv_theme_t*, lv_obj_t* obj) { AddFnkButtonText(obj); }
+
+lv_obj_tree_walk_res_t AddFnkButtonTextWalk(lv_obj_t* obj, void*) {
+    AddFnkButtonText(obj);
+    return LV_OBJ_TREE_WALK_NEXT;
+}
+}  // namespace
+
+void LcdDisplay::ApplyFnkChrome() {
+    static bool theme_installed = false;
+    if (!theme_installed) {
+        theme_installed = true;
+        lv_style_init(&g_fnk_button_text);
+        lv_style_set_text_color(&g_fnk_button_text, kText);
+        if (lv_theme_t* base = lv_display_get_theme(display_)) {
+            g_fnk_theme = *base;
+            lv_theme_set_parent(&g_fnk_theme, base);
+            lv_theme_set_apply_cb(&g_fnk_theme, FnkThemeApply);
+            lv_display_set_theme(display_, &g_fnk_theme);
+        }
+        // Buttons created before the theme was installed.
+        lv_obj_tree_walk(lv_screen_active(), AddFnkButtonTextWalk, nullptr);
+        lv_obj_tree_walk(lv_layer_top(), AddFnkButtonTextWalk, nullptr);
+    }
+    lv_style_set_text_color(&g_fnk_button_text, kText);
+    lv_obj_report_style_change(&g_fnk_button_text);
+    // Labels without a colour of their own inherit it from the screen: the
+    // theme's text colour, not the white of the standard theme.
+    lv_obj_set_style_text_color(lv_screen_active(), kText, 0);
+    if (top_bar_ != nullptr) {
+        lv_obj_set_style_bg_color(top_bar_, kTop, 0);
+        lv_obj_set_style_bg_opa(top_bar_, LV_OPA_COVER, 0);
+    }
+    if (container_ != nullptr) {
+        lv_obj_set_style_bg_image_src(container_, nullptr, 0);
+        lv_obj_set_style_bg_color(container_, kBg, 0);
+    }
+    for (lv_obj_t* icon : {network_label_, mute_label_, battery_label_, status_label_, notification_label_}) {
+        if (icon != nullptr) lv_obj_set_style_text_color(icon, kText, 0);
+    }
+}
+
+void LcdDisplay::RefreshThemeModeChoice() {
+    const int mode = ui_theme::StoredMode();
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t* button = settings_theme_mode_buttons_[i];
+        if (!button) continue;
+        lv_obj_set_style_bg_color(button, i == mode ? kAccent : kCardHi, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(button, 0), i == mode ? kOnAccent : kText, 0);
+    }
+}
+
+void LcdDisplay::SelectThemeMode(int mode) {
+    if (mode < ui_theme::kModeDark || mode > ui_theme::kModeAuto || mode == ui_theme::StoredMode()) return;
+    Settings("display", true).SetInt("theme_mode", mode);
+    ESP_LOGI(TAG, "THEME_MODE %d", mode);
+    UpdateThemeMode(true);
+    RefreshThemeModeChoice();
+}
+
+void LcdDisplay::UpdateThemeMode(bool force) {
+    // Every 5 s from the service timer (250 ms), at once after a choice.
+    if (!force && ++theme_mode_tick_ < 20) return;
+    theme_mode_tick_ = 0;
+    const ui_theme::Mode mode = ui_theme::StoredMode();
+    bool light = mode == ui_theme::kModeLight;
+    if (mode == ui_theme::kModeAuto) {
+        // Day and night as in the weather widget; without weather data the
+        // local clock (7:00-19:00), and before the clock is set the last choice.
+        const auto data = WeatherService::GetInstance().GetSnapshot();
+        const time_t now = time(nullptr);
+        if (data.valid) {
+            light = data.current.is_day;
+        } else if (now >= 1704067200) {
+            struct tm local{};
+            TimeOffset::ToLocalTime(now, &local);
+            light = local.tm_hour >= 7 && local.tm_hour < 19;
+        } else {
+            light = ui_theme::IsLight();
+        }
+        if (light != ui_theme::IsLight()) Settings("display", true).SetBool("theme_auto_day", light);
+    }
+    if (light != ui_theme::IsLight()) {
+        ApplyLightMode(light);
+        RefreshThemeModeChoice();
+    }
+}
+
+void LcdDisplay::SelectRotation(bool rotated) {
+    // Runs in the LVGL task (a click). LVGL marks the whole screen for redraw and
+    // the port mirrors the panel in hardware, so no restart is needed.
+    if (!display_) return;
+    const auto target = s_portrait ? (rotated ? LV_DISPLAY_ROTATION_270 : LV_DISPLAY_ROTATION_90)
+                                   : (rotated ? LV_DISPLAY_ROTATION_180 : LV_DISPLAY_ROTATION_0);
+    if (lv_display_get_rotation(display_) == target) return;
+    lv_display_set_rotation(display_, target);
+    Settings("display", true).SetBool("rotate180", rotated);
+    ESP_LOGI(TAG, "SCREEN_ROTATION %d", rotated ? 180 : 0);
+    for (int i = 0; i < 2; ++i) {
+        if (!settings_rotation_buttons_[i]) continue;
+        const bool selected = (i == 1) == rotated;
+        lv_obj_set_style_bg_color(settings_rotation_buttons_[i], selected ? kAccent : kCardHi, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(settings_rotation_buttons_[i], 0),
+                                    selected ? kOnAccent : kText, 0);
+    }
 }
 
 void LcdDisplay::ShowRestartDialog(const char* message, void (LcdDisplay::*apply)(), void (LcdDisplay::*cancel)()) {
@@ -5122,7 +6821,8 @@ void LcdDisplay::ShowRestartDialog(const char* message, void (LcdDisplay::*apply
     lv_obj_add_flag(avatar_dialog_, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t* card = lv_obj_create(avatar_dialog_);
-    lv_obj_set_size(card, 390, 178);
+    const int32_t dialog_w = std::min<int32_t>(390, LV_HOR_RES - 20);
+    lv_obj_set_size(card, dialog_w, 178);
     lv_obj_center(card);
     lv_obj_set_style_bg_color(card, kCard, 0);
     lv_obj_set_style_border_width(card, 1, 0);
@@ -5137,10 +6837,12 @@ void LcdDisplay::ShowRestartDialog(const char* message, void (LcdDisplay::*apply
     lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(text, LV_ALIGN_TOP_MID, 0, 14);
 
-    auto make_button = [this, card](const char* caption, bool yes) {
+    auto make_button = [this, card, dialog_w](const char* caption, bool yes) {
         lv_obj_t* button = lv_btn_create(card);
-        lv_obj_set_size(button, 140, 40);
-        lv_obj_align(button, yes ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, yes ? -20 : 20, -16);
+        lv_obj_set_size(button, std::min<int32_t>(140, (dialog_w - 60) / 2), 40);
+        // Portrait: from the edges of the card, or the two would overlap.
+        const int32_t inset = s_portrait ? 0 : 20;
+        lv_obj_align(button, yes ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, yes ? -inset : inset, -16);
         lv_obj_set_style_bg_color(button, yes ? kAccent : kCardHi, 0);
         lv_obj_set_style_radius(button, 8, 0);
         lv_obj_set_style_shadow_width(button, 0, 0);
@@ -5176,30 +6878,63 @@ void LcdDisplay::CloseAvatarDialog() {
 }
 
 void LcdDisplay::RefreshWakeWordChoice() {
-    if (!settings_wake_dropdown_) return;
+    if (!settings_wake_button_) return;
     // Only the words whose models are in the assets partition (an OTA update
     // does not bring new models); the active one is selected.
     const uint32_t mask = wake_choice::AvailableMask();
     const int active = wake_choice::ActiveIndex();
-    std::string options;
     settings_wake_option_count_ = 0;
-    int selected = 0;
-    for (int i = 0; i < wake_choice::kCount; ++i) {
+    for (int i = 0; i < wake_choice::kCount && settings_wake_option_count_ < static_cast<int>(std::size(settings_wake_options_)); ++i) {
         if ((mask & (1u << i)) == 0 && i != active) continue;
-        if (i == active) selected = settings_wake_option_count_;
-        if (!options.empty()) options += "\n";
-        options += wake_choice::kNames[i];
         settings_wake_options_[settings_wake_option_count_++] = i;
     }
-    if (settings_wake_option_count_ == 0) {
-        options = "--";
-        settings_wake_options_[0] = -1;
-        settings_wake_option_count_ = 1;
+    const int shown = wake_pending_index_ >= 0 ? wake_pending_index_ : active;
+    const char* name = shown >= 0 && shown < wake_choice::kCount ? wake_choice::kNames[shown] : "--";
+    auto caption = lv_obj_get_child(settings_wake_button_, 0);
+    if (std::strcmp(lv_label_get_text(caption), name) != 0) lv_label_set_text(caption, name);
+    if (settings_wake_option_count_ > 1) lv_obj_remove_state(settings_wake_button_, LV_STATE_DISABLED);
+    else lv_obj_add_state(settings_wake_button_, LV_STATE_DISABLED);
+}
+
+void LcdDisplay::ToggleWakePopup() {
+    if (settings_wake_popup_) {
+        CloseWakePopup();
+        return;
     }
-    lv_dropdown_set_options(settings_wake_dropdown_, options.c_str());
-    lv_dropdown_set_selected(settings_wake_dropdown_, selected);
-    if (settings_wake_option_count_ > 1) lv_obj_remove_state(settings_wake_dropdown_, LV_STATE_DISABLED);
-    else lv_obj_add_state(settings_wake_dropdown_, LV_STATE_DISABLED);
+    if (!settings_wake_button_ || settings_wake_option_count_ <= 1 || avatar_dialog_) return;
+    const char* names[std::size(settings_wake_options_)];
+    int current = -1;
+    const int active = wake_choice::ActiveIndex();
+    for (int option = 0; option < settings_wake_option_count_; ++option) {
+        names[option] = wake_choice::kNames[settings_wake_options_[option]];
+        if (settings_wake_options_[option] == active) current = option;
+    }
+    settings_wake_popup_ = OpenChoicePopup(settings_pages_[2], settings_wake_button_, 176, names,
+                                           settings_wake_option_count_, current, [](lv_event_t* e) {
+        auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        const int option = static_cast<int>(
+            reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(e))));
+        self->CloseWakePopup();
+        self->PickWakeOption(option);
+    });
+}
+
+void LcdDisplay::CloseWakePopup() {
+    if (!settings_wake_popup_) return;
+    lv_obj_add_flag(settings_wake_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_delete_async(settings_wake_popup_);  // it may be closed by one of its own rows
+    settings_wake_popup_ = nullptr;
+}
+
+void LcdDisplay::PickWakeOption(int option) {
+    if (option < 0 || option >= settings_wake_option_count_) return;
+    const int index = settings_wake_options_[option];
+    if (index < 0 || index == wake_choice::ActiveIndex()) return;
+    wake_pending_index_ = index;
+    RefreshWakeWordChoice();
+    char text[256];
+    snprintf(text, sizeof(text), Lang::Strings::UI_WAKE_WORD_CONFIRM, wake_choice::kNames[index]);
+    ShowRestartDialog(text, &LcdDisplay::ApplyWakeWord, &LcdDisplay::CancelWakeWord);
 }
 
 void LcdDisplay::CancelWakeWord() {
@@ -5213,7 +6948,7 @@ void LcdDisplay::ApplyWakeWord() {
     if (index < 0) return;
     wake_choice::Store(index);
     ESP_LOGI(TAG, "WAKE_WORD_CHANGE to=%s; rebooting", wake_choice::kKeys[index]);
-    if (settings_wake_dropdown_) lv_obj_add_state(settings_wake_dropdown_, LV_STATE_DISABLED);
+    if (settings_wake_button_) lv_obj_add_state(settings_wake_button_, LV_STATE_DISABLED);
     Application::GetInstance().Schedule([]() {
         vTaskDelay(pdMS_TO_TICKS(300));
         Application::GetInstance().Reboot();
@@ -5221,23 +6956,133 @@ void LcdDisplay::ApplyWakeWord() {
 }
 
 void LcdDisplay::RefreshLanguageChoice() {
-    for (int i = 0; i < 2; ++i) {
-        lv_obj_t* choice = settings_language_buttons_[i];
-        if (!choice) continue;
+    if (!settings_language_button_) return;
+    // The language being checked or installed, else the running one.
+    const char* name = CustomOtaPolicy::LanguageKey();
+    for (int i = 0; i < kFirmwareLanguageCount; ++i) {
         const bool current = std::strcmp(kFirmwareLanguages[i].key, CustomOtaPolicy::LanguageKey()) == 0;
-        const bool selected = language_pending_ >= 0 ? i == language_pending_ : current;
-        lv_obj_set_style_bg_color(choice, selected ? kAccent : kCardHi, 0);
-        lv_obj_set_style_text_color(lv_obj_get_child(choice, 0), selected ? kOnAccent : kText, 0);
-        if (language_check_in_progress_) {
-            lv_obj_add_state(choice, LV_STATE_DISABLED);
-        } else {
-            lv_obj_clear_state(choice, LV_STATE_DISABLED);
-        }
+        if (language_pending_ >= 0 ? i == language_pending_ : current) name = kFirmwareLanguages[i].name;
+    }
+    auto caption = lv_obj_get_child(settings_language_button_, 0);
+    if (std::strcmp(lv_label_get_text(caption), name) != 0) lv_label_set_text(caption, name);
+    lv_obj_set_style_bg_color(settings_language_button_, kCardHi, 0);
+    if (language_check_in_progress_) {
+        lv_obj_add_state(settings_language_button_, LV_STATE_DISABLED);
+    } else {
+        lv_obj_clear_state(settings_language_button_, LV_STATE_DISABLED);
     }
 }
 
+void LcdDisplay::ToggleLanguagePopup() {
+    if (settings_language_popup_) {
+        CloseLanguagePopup();
+        return;
+    }
+    if (!settings_language_button_ || language_check_in_progress_ || ota_check_in_progress_ || avatar_dialog_) return;
+    const char* names[kFirmwareLanguageCount];
+    int current = -1;
+    for (int i = 0; i < kFirmwareLanguageCount; ++i) {
+        names[i] = kFirmwareLanguages[i].name;
+        if (std::strcmp(kFirmwareLanguages[i].key, CustomOtaPolicy::LanguageKey()) == 0) current = i;
+    }
+    settings_language_popup_ = OpenChoicePopup(settings_pages_[3], settings_language_button_, 176, names,
+                                               kFirmwareLanguageCount, current, [](lv_event_t* e) {
+        auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+        const int index = static_cast<int>(
+            reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(e))));
+        self->CloseLanguagePopup();
+        self->SelectLanguage(index);
+    });
+}
+
+lv_obj_t* LcdDisplay::MakeChoiceButton(lv_obj_t* parent, int width) {
+    // The chosen value on the left, an arrow up on the right: the list opens upwards.
+    auto button = MakeButton(parent, "", width, 34, kCardHi);
+    lv_obj_set_style_radius(button, 8, 0);
+    lv_obj_set_style_pad_all(button, 0, 0);
+    auto caption = lv_obj_get_child(button, 0);
+    lv_obj_set_style_text_font(caption, &font_noto_sans_radio_16_4, 0);
+    lv_obj_set_style_text_color(caption, kText, 0);
+    lv_obj_set_width(caption, width - 44);
+    lv_label_set_long_mode(caption, LV_LABEL_LONG_DOT);
+    lv_obj_align(caption, LV_ALIGN_LEFT_MID, 12, 0);
+    auto arrow = lv_label_create(button);
+    lv_label_set_text(arrow, MATERIAL_SYMBOLS_KEYBOARD_ARROW_UP);
+    lv_obj_set_style_text_font(arrow, &BUILTIN_ICON_FONT, 0);
+    lv_obj_set_style_text_color(arrow, kText, 0);
+    lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -8, 0);
+    return button;
+}
+
+lv_obj_t* LcdDisplay::OpenChoicePopup(lv_obj_t* page, lv_obj_t* anchor, int width, const char* const* names,
+                                      int count, int current, lv_event_cb_t on_pick) {
+    constexpr int kRowHeight = 38;
+    auto popup = lv_obj_create(page);
+    lv_obj_set_size(popup, width, count * (kRowHeight + 4) + 4);
+    lv_obj_set_style_radius(popup, 10, 0);
+    lv_obj_set_style_bg_color(popup, kCard, 0);
+    lv_obj_set_style_bg_opa(popup, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(popup, 1, 0);
+    lv_obj_set_style_border_color(popup, kBorder, 0);
+    lv_obj_set_style_pad_all(popup, 0, 0);
+    DisableScroll(popup);
+    lv_obj_t* chosen_row = nullptr;
+    for (int i = 0; i < count; ++i) {
+        const bool chosen = i == current;
+        auto row = MakeButton(popup, names[i], width - 8, kRowHeight, chosen ? kAccent : kCardHi);
+        lv_obj_set_pos(row, 4, 4 + i * (kRowHeight + 4));
+        lv_obj_set_style_radius(row, 8, 0);
+        auto caption = lv_obj_get_child(row, 0);
+        lv_obj_set_style_text_font(caption, &font_noto_sans_radio_16_4, 0);
+        lv_obj_set_style_text_color(caption, chosen ? kOnAccent : kText, 0);
+        lv_obj_set_width(caption, width - 32);
+        lv_label_set_long_mode(caption, LV_LABEL_LONG_DOT);
+        lv_obj_align(caption, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_set_user_data(row, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+        lv_obj_add_event_cb(row, on_pick, LV_EVENT_CLICKED, this);
+        if (chosen) chosen_row = row;
+    }
+    // Above the button, in the visible part of the page. A list taller than
+    // the room above the button scrolls (screen pixels from here on: the
+    // parenthesised calls bypass the FNK0104B logical-canvas macros).
+    lv_obj_update_layout(page);
+    lv_area_t anchor_area;
+    lv_area_t page_area;
+    lv_obj_get_coords(anchor, &anchor_area);
+    lv_obj_get_coords(page, &page_area);
+    const int32_t room = anchor_area.y1 - page_area.y1 - 8;
+    if (lv_obj_get_height(popup) > room && room > 0) {
+        (lv_obj_set_height)(popup, room);
+        lv_obj_add_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scroll_dir(popup, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(popup, LV_SCROLLBAR_MODE_AUTO);
+        lv_obj_set_style_width(popup, 3, LV_PART_SCROLLBAR);
+        lv_obj_set_style_bg_color(popup, kAccent, LV_PART_SCROLLBAR);
+        lv_obj_set_style_bg_opa(popup, LV_OPA_70, LV_PART_SCROLLBAR);
+        // The bottom padding keeps the last row clear of the edge.
+        lv_obj_set_style_pad_bottom(popup, 4, 0);
+    }
+    lv_obj_align_to(popup, anchor, LV_ALIGN_OUT_TOP_RIGHT, 0, -4);
+    lv_obj_move_foreground(popup);
+    if (chosen_row) {
+        lv_obj_update_layout(popup);
+        lv_obj_scroll_to_view(chosen_row, LV_ANIM_OFF);
+    }
+    return popup;
+}
+
+void LcdDisplay::CloseLanguagePopup() {
+    if (!settings_language_popup_) return;
+    lv_obj_add_flag(settings_language_popup_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_delete_async(settings_language_popup_);  // it may be closed by one of its own rows
+    settings_language_popup_ = nullptr;
+}
+
 void LcdDisplay::SelectLanguage(int index) {
-    if (index < 0 || index > 1 || language_check_in_progress_ || ota_check_in_progress_ || avatar_dialog_) return;
+    if (index < 0 || index >= kFirmwareLanguageCount || language_check_in_progress_ || ota_check_in_progress_ ||
+        avatar_dialog_) {
+        return;
+    }
     if (std::strcmp(kFirmwareLanguages[index].key, CustomOtaPolicy::LanguageKey()) == 0) return;
     language_pending_ = index;
     language_check_in_progress_ = true;
@@ -5285,8 +7130,8 @@ void LcdDisplay::OnLanguageChecked(int index) {
 
 void LcdDisplay::ApplyLanguage() {
     CloseAvatarDialog();
-    for (auto choice : settings_language_buttons_)
-        if (choice) lv_obj_add_state(choice, LV_STATE_DISABLED);
+    CloseLanguagePopup();
+    if (settings_language_button_) lv_obj_add_state(settings_language_button_, LV_STATE_DISABLED);
     if (settings_language_status_) lv_label_set_text(settings_language_status_, Lang::Strings::UI_RESTARTING);
     ESP_LOGI(TAG, "LANGUAGE_CHANGE to=%s", language_pending_ >= 0 ? kFirmwareLanguages[language_pending_].key : "?");
     // Restarts into the minimal updater; it only returns on failure.
@@ -5322,6 +7167,26 @@ void LcdDisplay::ApplyAmplifier() {
     });
 }
 
+void LcdDisplay::SelectExternalDac(bool stereo_dac) {
+    if (stereo_dac == FnkExternalDacSelected()) return;
+    dac_pending_stereo_ = stereo_dac;
+    ShowRestartDialog(stereo_dac ? Lang::Strings::UI_EXT_OUTPUT_DAC_CONFIRM : Lang::Strings::UI_EXT_OUTPUT_AMP_CONFIRM,
+                      &LcdDisplay::ApplyExternalDac, nullptr);
+}
+
+void LcdDisplay::ApplyExternalDac() {
+    const bool stereo_dac = dac_pending_stereo_;
+    CloseAvatarDialog();
+    FnkSelectExternalDac(stereo_dac);
+    ESP_LOGI(TAG, "EXTERNAL_OUTPUT_CHANGE to=%s; rebooting", stereo_dac ? "pcm5102a" : "max98357a");
+    for (auto button : settings_dac_buttons_)
+        if (button) lv_obj_add_state(button, LV_STATE_DISABLED);
+    Application::GetInstance().Schedule([]() {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        Application::GetInstance().Reboot();
+    });
+}
+
 void LcdDisplay::SelectMicInput(bool external) {
     if (external == FnkExternalMicSelected()) return;
     mic_pending_external_ = external;
@@ -5349,6 +7214,42 @@ void LcdDisplay::StepMicGain(int direction) {
         lv_label_set_text_fmt(settings_mic_gain_label_, Lang::Strings::UI_DB_FORMAT, db);
 }
 
+void LcdDisplay::ApplyOrientation() {
+    const bool portrait = !s_portrait;
+    CloseAvatarDialog();
+    {
+        Settings settings("display", true);
+        settings.SetBool("portrait", portrait);
+    }
+    ESP_LOGI(TAG, "ORIENTATION_CHANGE to=%s; rebooting", portrait ? "portrait" : "landscape");
+    Application::GetInstance().Schedule([]() {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        Application::GetInstance().Reboot();
+    });
+}
+
+int LcdDisplay::SelectBusClock(int board_hz) {
+    s_bus_hz = board_hz;
+    s_bus_slow = Settings("display").GetBool("slow_bus", false);
+    const int hz = s_bus_slow ? board_hz / 2 : board_hz;
+    ESP_LOGI(TAG, "SCREEN_CLOCK %d MHz", hz / 1000000);
+    return hz;
+}
+
+void LcdDisplay::ApplyBusClock() {
+    const bool slow = !s_bus_slow;
+    CloseAvatarDialog();
+    {
+        Settings settings("display", true);
+        settings.SetBool("slow_bus", slow);
+    }
+    ESP_LOGI(TAG, "SCREEN_CLOCK_CHANGE slow=%d; rebooting", slow);
+    Application::GetInstance().Schedule([]() {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        Application::GetInstance().Reboot();
+    });
+}
+
 void LcdDisplay::ApplyGenTab() {
     const bool enable = !gen_tab_enabled_;
     CloseAvatarDialog();
@@ -5364,24 +7265,52 @@ void LcdDisplay::ApplyGenTab() {
     });
 }
 
+void LcdDisplay::FitFaceRoot() {
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    if (!avatar_neon_ && anime_face_root_ != nullptr) {
+        // The anime artwork is a fixed 240 px composition. Scale its root
+        // to the face box (160 px, 150 px in portrait); the transform layer covers only the face.
+        lv_obj_set_style_transform_pivot_x(anime_face_root_, 120, 0);
+        lv_obj_set_style_transform_pivot_y(anime_face_root_, 120, 0);
+        lv_obj_set_style_transform_scale(anime_face_root_, s_portrait ? 160 : 171, 0);
+    }
+#endif
+}
+
+void LcdDisplay::ApplyAiPanelColours() {
+    const bool light = ui_theme::IsLight();
+    const lv_color_t background = lv_color_hex(ui_theme::FaceBackground());
+    if (ai_center_ != nullptr) lv_obj_set_style_bg_color(ai_center_, background, 0);
+    if (bottom_bar_ != nullptr) {
+        lv_obj_set_style_bg_color(bottom_bar_, background, 0);
+        lv_obj_set_style_border_color(bottom_bar_, background, 0);
+    }
+    if (chat_message_label_ != nullptr)
+        lv_obj_set_style_text_color(chat_message_label_, light ? kText : lv_color_white(), 0);
+}
+
 void LcdDisplay::ApplyAvatar() {
+    // LVGL task (a click): the other face replaces this one at once.
     const bool neon = avatar_pending_neon_;
-    CloseAvatarDialog();
-    {
-        Settings settings("display", true);
-        settings.SetInt("avatar", neon ? 1 : 0);  // 1: the second avatar (now the neon eyes)
+    if (neon == avatar_neon_) return;
+    Settings("display", true).SetInt("avatar", neon ? 1 : 0);  // 1: the neon eyes
+    const bool ok = anime_face_.Switch(neon);
+    avatar_neon_ = neon;
+    anime_face_root_ = ok ? anime_face_.Root() : nullptr;
+    FitFaceRoot();
+    if (ok && anime_face_timer_ == nullptr) {
+        anime_face_timer_ = lv_timer_create([](lv_timer_t* t) {
+            auto* self = static_cast<LcdDisplay*>(lv_timer_get_user_data(t));
+            if (self) self->UpdateAnimeFaceAnimation();
+        }, 33, this);
     }
-    ESP_LOGI(TAG, "AVATAR_CHANGE to=%s; rebooting", neon ? "neon" : "anime");
+    ESP_LOGI(TAG, "AVATAR_CHANGE to=%s ok=%d", neon ? "neon" : "anime", ok ? 1 : 0);
     for (int i = 0; i < 2; ++i) {
-        if (avatar_buttons_[i]) {
-            lv_obj_add_state(avatar_buttons_[i], LV_STATE_DISABLED);
-            lv_obj_set_style_bg_color(avatar_buttons_[i], (i == 1) == neon ? kAccent : kCardHi, 0);
-        }
+        if (!avatar_buttons_[i]) continue;
+        const bool selected = (i == 1) == neon;
+        lv_obj_set_style_bg_color(avatar_buttons_[i], selected ? kAccent : kCardHi, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(avatar_buttons_[i], 0), selected ? kOnAccent : kText, 0);
     }
-    Application::GetInstance().Schedule([]() {
-        vTaskDelay(pdMS_TO_TICKS(300));
-        Application::GetInstance().Reboot();
-    });
 }
 #endif
 
@@ -5579,9 +7508,40 @@ void LcdDisplay::UpdateAutoBrightness() {
         lv_tick_elaps(saver_shown_ms_) >= 60000) {
         if (auto backlight = Board::GetInstance().GetBacklight()) backlight->SetBrightness(0, false);
         saver_panel_off_ = true;
+        saver_flip_.Stop();
         ESP_LOGI(TAG, "SCREENSAVER backlight off");
     }
 #endif
+}
+
+void LcdDisplay::SetNavPulse(lv_obj_t* target, bool on, bool image) {
+    if (target == nullptr) return;
+    auto style_scale = [](void* var, int32_t value) {
+        lv_obj_set_style_transform_scale(static_cast<lv_obj_t*>(var), value, 0);
+    };
+    auto image_scale = [](void* var, int32_t value) {
+        lv_image_set_scale(static_cast<lv_obj_t*>(var), static_cast<uint32_t>(value));
+    };
+    const lv_anim_exec_xcb_t exec = image ? static_cast<lv_anim_exec_xcb_t>(image_scale)
+                                          : static_cast<lv_anim_exec_xcb_t>(style_scale);
+    const bool running = lv_anim_get(target, exec) != nullptr;
+    if (on == running) return;
+    if (!on) {
+        lv_anim_delete(target, exec);
+        exec(target, LV_SCALE_NONE);
+        return;
+    }
+    // About 10 % larger and back, 1.5 s per cycle.
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, target);
+    lv_anim_set_exec_cb(&anim, exec);
+    lv_anim_set_values(&anim, LV_SCALE_NONE, LV_SCALE_NONE * 11 / 10);
+    lv_anim_set_duration(&anim, 750);
+    lv_anim_set_reverse_duration(&anim, 750);
+    lv_anim_set_repeat_count(&anim, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in_out);
+    lv_anim_start(&anim);
 }
 
 void LcdDisplay::UpdateServiceIndicators() {
@@ -5626,8 +7586,10 @@ void LcdDisplay::UpdateServiceIndicators() {
     bool audius_track = false;
     bool audius_center = false;
 #if CONFIG_FNK_AUDIUS_MUSIC
-    // An Audius track plays through the radio player but is music: shuffle, repeat and the skips act on its queue.
-    audius_track = online && AudiusMusic::IsAudiusTrack(online_station);
+    // A track of an online list (Audius or Bandcamp) plays through the radio player but is music: shuffle, repeat and
+    // the skips act on its queue.
+    AudiusMusic* track_list = online ? AudiusMusic::ForTrack(online_station) : nullptr;
+    audius_track = track_list != nullptr;
     {
         RadioStationInfo parked;
         const bool idle = active_media_source_ == ActiveMediaSource::None &&
@@ -5636,10 +7598,11 @@ void LcdDisplay::UpdateServiceIndicators() {
         audius_center = audius_track || (idle && AudiusListShown());
     }
     audius_center_ = audius_center;
+    center_list_ = track_list != nullptr ? track_list : audius_center ? &ShownList() : nullptr;
     if (audius_center) {
         center_radio = false;
-        shuffle_on = AudiusMusic::GetInstance().ShuffleEnabled();
-        repeat_on = AudiusMusic::GetInstance().RepeatEnabled();
+        shuffle_on = center_list_->ShuffleEnabled();
+        repeat_on = center_list_->RepeatEnabled();
     }
 #endif
     if (media_shuffle_button_) {
@@ -5674,6 +7637,8 @@ void LcdDisplay::UpdateServiceIndicators() {
             }
             lv_label_set_text(lv_obj_get_child(media_favorite_button_, 0),
                               IsStationFavorite(uuid) ? "★" : "☆");
+            // No station is chosen yet (after a start): there is nothing to add, so no star.
+            if (uuid.empty()) lv_obj_add_flag(media_favorite_button_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_style_text_font(lv_obj_get_child(media_favorite_button_, 0), &font_noto_sans_symbols_star_20_4, 0);
         }
         else lv_obj_add_flag(media_favorite_button_, LV_OBJ_FLAG_HIDDEN);
@@ -5743,7 +7708,7 @@ void LcdDisplay::UpdateServiceIndicators() {
 #endif
     if (media_header_label_) {
         // Source line: a song online, a station, or a local track (SD or GEN).
-        const char* source = audius_track ? "Audius"
+        const char* source = audius_track && AudiusMusic::IsAudiusTrack(online_station) ? "Audius"
                              : online     ? Lang::Strings::UI_SOURCE_ONLINE
                              : active_media_source_ == ActiveMediaSource::Radio ? Lang::Strings::UI_SOURCE_RADIO
                                                                                 : Lang::Strings::UI_MUSIC;
@@ -5776,7 +7741,7 @@ void LcdDisplay::UpdateServiceIndicators() {
     }
     bool list_changed = false;
 #if CONFIG_FNK_AUDIUS_MUSIC
-    list_changed = AudiusListShown() && AudiusMusic::GetInstance().Revision() != audius_shown_revision_;
+    list_changed = AudiusListShown() && ShownList().Revision() != audius_shown_revision_;
 #endif
     if (track_count != last_track_count || media_browser_mode_ != last_browser_mode || catalog_changed ||
         playing_key != last_playing_key || list_changed) {
@@ -5824,6 +7789,10 @@ void LcdDisplay::UpdateServiceIndicators() {
         if (nav_radio_receiver_)
             lv_obj_set_style_border_color(nav_radio_receiver_, radio_on ? kAccent : kMuted, 0);
         if (nav_gen_icon_) lv_obj_set_style_image_recolor(nav_gen_icon_, generated_on ? kAccent : kMuted, 0);
+        // The icon of a playing source pulses gently.
+        SetNavPulse(nav_icon_boxes_[0], radio_on, false);
+        SetNavPulse(nav_icon_boxes_[1], music_on, false);
+        SetNavPulse(nav_gen_icon_, generated_on, true);
     }
     if (top_volume_value_label_) {
         auto codec = Board::GetInstance().GetAudioCodec();
@@ -5858,7 +7827,14 @@ void LcdDisplay::UpdateServiceIndicators() {
                     lv_obj_update_layout(top_bar_);
                     const int32_t time_w = lv_obj_get_width(top_time_label_);
                     const int32_t gap = PanelWidth(10);
-                    const int32_t x = PanelWidth(183) - (time_w + gap + lv_obj_get_width(top_date_label_)) / 2;
+                    int32_t total = time_w + gap + lv_obj_get_width(top_date_label_);
+                    // Portrait: between the Wi-Fi icon and the speaker (x 36..160);
+                    // the date is left out when both do not fit (FNK0104B: it
+                    // is in the weather card).
+                    const bool date_fits = !s_portrait || (!s_short && total <= 122);
+                    SetShown(top_date_label_, date_fits);
+                    if (!date_fits) total = time_w;
+                    const int32_t x = PanelWidth(s_portrait ? 98 : 183) - total / 2;
                     lv_obj_set_x(top_time_label_, x);
                     lv_obj_set_x(top_date_label_, x + time_w + gap);
                 }
@@ -5867,12 +7843,35 @@ void LcdDisplay::UpdateServiceIndicators() {
     }
 }
 
+void LcdDisplay::UpdateNavButtons() {
+    auto highlight = [](lv_obj_t* button, bool selected) {
+        lv_obj_set_style_bg_color(button, selected ? kCardHi : ui_theme::Active().inset, 0);
+        lv_obj_set_style_border_width(button, selected ? 2 : 0, 0);
+        lv_obj_set_style_border_color(button, kAccent, 0);
+    };
+    // The radio and music buttons stand in the other order than their tabs.
+    const int current = current_tab_index_ == 1 ? 2 : current_tab_index_ == 2 ? 1 : current_tab_index_;
+    for (int i = 0; i < 6; ++i) {
+        if (!nav_buttons_[i]) continue;
+        lv_obj_set_flag(nav_buttons_[i], LV_OBJ_FLAG_HIDDEN, (i >= 4) != nav_extra_);
+        highlight(nav_buttons_[i], i == current);
+    }
+    if (!nav_more_button_) return;
+    for (auto dot : nav_more_dots_) lv_obj_set_flag(dot, LV_OBJ_FLAG_HIDDEN, nav_extra_);
+    lv_obj_set_flag(lv_obj_get_child(nav_more_button_, 0), LV_OBJ_FLAG_HIDDEN, !nav_extra_);
+    // The open page belongs to the menu that is not shown.
+    highlight(nav_more_button_, (current >= 4) != nav_extra_);
+}
+
 void LcdDisplay::SwitchTab(int tab_index)
 {
     DisplayLockGuard lock(this);
 
     // Any tab switch (including automatic ones) leaves the settings menu.
     if (settings_root_) lv_obj_add_flag(settings_root_, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    CloseWeatherPage();  // it stands in for the AI view
+#endif
     current_tab_index_ = tab_index;
     // AI has no media-browser mode of its own. Preserve the last media mode
     // while AI is visible so opening it never prepares or scans a playlist.
@@ -5885,7 +7884,7 @@ void LcdDisplay::SwitchTab(int tab_index)
     media_radio_mode_ = (media_browser_mode_ == MediaBrowserMode::Radio);
 #if CONFIG_FNK_AUDIUS_MUSIC
     CloseAudiusPicker();
-    if (tab_index == 1 && audius_source_) AudiusMusic::GetInstance().EnsureLoaded();
+    if (tab_index == 1 && player_source_ != kPlayerSd) ShownList().EnsureLoaded();
 #endif
     if (tab_index == 3) {
         std::string error;
@@ -5909,31 +7908,16 @@ void LcdDisplay::SwitchTab(int tab_index)
         (tab_index == 0) ? lv_obj_remove_flag(ai_view_, LV_OBJ_FLAG_HIDDEN)
                          : lv_obj_add_flag(ai_view_, LV_OBJ_FLAG_HIDDEN);
     if (panel_player_)
-        (tab_index == 0) ? lv_obj_add_flag(panel_player_, LV_OBJ_FLAG_HIDDEN)
-                         : lv_obj_remove_flag(panel_player_, LV_OBJ_FLAG_HIDDEN);
+        (tab_index == 0 || tab_index >= 4) ? lv_obj_add_flag(panel_player_, LV_OBJ_FLAG_HIDDEN)
+                                           : lv_obj_remove_flag(panel_player_, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    ShowExtraPage(tab_index);
+#endif
     if (tab_index == 2) RefreshRadioCatalogPage(true);
 
-    /* navigation highlight */
-
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!nav_buttons_[i])
-            continue;
-
-        bool selected =
-            (tab_index == 0 && i == 0) ||
-            (tab_index == 1 && i == 2) ||
-            (tab_index == 2 && i == 1) ||
-            (tab_index == 3 && i == 3);
-
-        lv_obj_set_style_bg_color(
-            nav_buttons_[i],
-            selected ? kCardHi : ui_theme::Active().inset,
-            0);
-
-        lv_obj_set_style_border_width(nav_buttons_[i], selected ? 2 : 0, 0);
-        lv_obj_set_style_border_color(nav_buttons_[i], kAccent, 0);
-    }
+    // The menu with the button of this page.
+    nav_extra_ = tab_index >= 4;
+    UpdateNavButtons();
 
     if (quick_settings_open_)
         ToggleQuickSettings();
@@ -5953,6 +7937,20 @@ void LcdDisplay::LayoutMediaSecondaryRow() {
     }
     if (count == 0) return;
     constexpr int kButton = 40;
+    if (s_portrait) {
+        // In the transport row: favourite (radio) or shuffle (music) left of
+        // "previous", stop (radio) or repeat (music) right of "next"; music has
+        // no stop button.
+        const bool repeat_shown = media_repeat_button_ && !lv_obj_has_flag(media_repeat_button_, LV_OBJ_FLAG_HIDDEN);
+        SetShown(media_stop_button_, !repeat_shown);
+        lv_obj_t* left = media_favorite_button_ && !lv_obj_has_flag(media_favorite_button_, LV_OBJ_FLAG_HIDDEN)
+                             ? media_favorite_button_
+                             : media_shuffle_button_;
+        lv_obj_t* right = repeat_shown ? media_repeat_button_ : media_stop_button_;
+        if (left) lv_obj_set_pos(left, 33, 112);
+        if (right) lv_obj_set_pos(right, 247, 112);
+        return;
+    }
     const int gap = count >= 4 ? 14 : 30;
     const int total = count * kButton + (count - 1) * gap;
     int x = (218 - total) / 2;
@@ -5964,6 +7962,10 @@ void LcdDisplay::LayoutMediaSecondaryRow() {
 
 void LcdDisplay::ShowSettings(bool show) {
     if (!settings_root_) return;
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    CloseLanguagePopup();
+    CloseWakePopup();
+#endif
     if (quick_settings_open_) ToggleQuickSettings();
     if (show) {
         SelectSettingsSection(settings_section_);
@@ -5984,7 +7986,7 @@ void LcdDisplay::UpdateSettingsInfo() {
             // the weather on screen (it may be the other one after a failure).
             auto& weather = WeatherService::GetInstance();
             const int chosen = weather.GetSelectedProvider();
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 if (!settings_weather_buttons_[i]) continue;
                 lv_obj_set_style_bg_color(settings_weather_buttons_[i], i == chosen ? kAccent : kCardHi, 0);
                 lv_obj_set_style_text_color(lv_obj_get_child(settings_weather_buttons_[i], 0),
@@ -5992,8 +7994,16 @@ void LcdDisplay::UpdateSettingsInfo() {
             }
             const int shown = weather.GetSnapshot().provider;
             const int source = shown >= 0 ? shown : chosen;
-            lv_label_set_text(settings_weather_credit_, source == 1 ? Lang::Strings::UI_WEATHER_CREDIT_METNO
-                                                                    : Lang::Strings::UI_WEATHER_CREDIT_OPEN_METEO);
+            const int yandex_status = weather.GetYandexStatus();
+            if (chosen == 2 && !weather.HasYandexKey()) {
+                lv_label_set_text(settings_weather_credit_, Lang::Strings::UI_WEATHER_YANDEX_NO_KEY);
+            } else if (chosen == 2 && source != 2 && yandex_status != 0 && yandex_status != 200) {
+                lv_label_set_text_fmt(settings_weather_credit_, Lang::Strings::UI_WEATHER_YANDEX_ERROR, yandex_status);
+            } else {
+                lv_label_set_text(settings_weather_credit_, source == 2   ? Lang::Strings::UI_WEATHER_CREDIT_YANDEX
+                                                            : source == 1 ? Lang::Strings::UI_WEATHER_CREDIT_METNO
+                                                                          : Lang::Strings::UI_WEATHER_CREDIT_OPEN_METEO);
+            }
         }
         auto& wifi = WifiManager::GetInstance();
         const bool connected = wifi.IsConnected();
@@ -6008,7 +8018,7 @@ void LcdDisplay::UpdateSettingsInfo() {
             const char* quality = rssi >= -55 ? Lang::Strings::UI_SIGNAL_EXCELLENT : rssi >= -67 ? Lang::Strings::UI_SIGNAL_GOOD
                                 : rssi >= -75 ? Lang::Strings::UI_SIGNAL_FAIR : Lang::Strings::UI_SIGNAL_WEAK;
             bars = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -75 ? 2 : 1;
-            lv_label_set_text_fmt(settings_wifi_signal_label_, "%s, %d dBm", quality, rssi);
+            lv_label_set_text_fmt(settings_wifi_signal_label_, s_portrait ? "%s\n%d dBm" : "%s, %d dBm", quality, rssi);
         } else {
             lv_label_set_text(settings_wifi_signal_label_, "--");
         }
@@ -6042,9 +8052,18 @@ void LcdDisplay::UpdateSettingsInfo() {
             }
         }
     } else if (settings_section_ == 3 && settings_memory_label_) {
-        lv_label_set_text_fmt(settings_memory_label_, Lang::Strings::UI_MEMORY_FORMAT,
-                              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                              static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+        char memory[96];
+        snprintf(memory, sizeof(memory), Lang::Strings::UI_MEMORY_FORMAT,
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+        if (s_portrait) {
+            // "free · min." becomes two lines.
+            if (char* dot = strstr(memory, " \u00b7 ")) {
+                *dot = '\n';
+                memmove(dot + 1, dot + 4, strlen(dot + 4) + 1);
+            }
+        }
+        lv_label_set_text(settings_memory_label_, memory);
     }
 }
 
@@ -6053,6 +8072,10 @@ void LcdDisplay::SelectSettingsSection(int section) {
 
     if (section < 0 || section >= 4) section = 0;
     settings_section_ = section;
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    CloseLanguagePopup();
+    CloseWakePopup();
+#endif
     if (settings_title_label_) lv_label_set_text(settings_title_label_, kTitles[section]);
     UpdateSettingsInfo();
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
@@ -6087,11 +8110,65 @@ void LcdDisplay::ToggleHomeAssistantSettingsServer() {
     }
     server.Start();
     if (server.IsRunning()) {
-        std::string message = "Web portal\nhttp://" + WifiManager::GetInstance().GetIpAddress() + "/";
-        ShowNotification(message, 5000);
+        ShowPortalAddressDialog("http://" + WifiManager::GetInstance().GetIpAddress() + "/");
     } else {
         ShowNotification("Web portal unavailable");
     }
+}
+
+// The web portal is running: where to open it on a computer. The portal goes on after OK.
+void LcdDisplay::ShowPortalAddressDialog(const std::string& address) {
+    DisplayLockGuard lock(this);
+    if (portal_dialog_ != nullptr) return;
+    portal_dialog_ = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(portal_dialog_, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_style_bg_color(portal_dialog_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(portal_dialog_, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(portal_dialog_, 0, 0);
+    lv_obj_set_style_pad_all(portal_dialog_, 0, 0);
+    lv_obj_add_flag(portal_dialog_, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t* card = lv_obj_create(portal_dialog_);
+    lv_obj_set_size(card, std::min<int32_t>(390, LV_HOR_RES - 20), 170);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, kCard, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, kAccent, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* prompt = lv_label_create(card);
+    lv_label_set_text(prompt, Lang::Strings::UI_PORTAL_OPEN_PROMPT);
+    lv_obj_set_width(prompt, std::min<int32_t>(350, LV_HOR_RES - 60));
+    lv_label_set_long_mode(prompt, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(prompt, &font_noto_sans_radio_16_4, 0);
+    lv_obj_set_style_text_color(prompt, kText, 0);
+    lv_obj_set_style_text_align(prompt, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(prompt, LV_ALIGN_TOP_MID, 0, 16);
+
+    lv_obj_t* url = lv_label_create(card);
+    lv_label_set_text(url, address.c_str());
+    lv_obj_set_style_text_font(url, &font_noto_sans_radio_16_4, 0);
+    lv_obj_set_style_text_color(url, kAccent, 0);
+    lv_obj_align(url, LV_ALIGN_TOP_MID, 0, 62);
+
+    lv_obj_t* ok = lv_btn_create(card);
+    lv_obj_set_size(ok, 150, 40);
+    lv_obj_align(ok, LV_ALIGN_BOTTOM_MID, 0, -14);
+    lv_obj_set_style_bg_color(ok, kAccent, 0);
+    lv_obj_set_style_text_color(ok, kOnAccent, 0);
+    auto* ok_label = lv_label_create(ok);
+    lv_label_set_text(ok_label, Lang::Strings::UI_OK);
+    lv_obj_set_style_text_font(ok_label, &font_noto_sans_radio_16_4, 0);
+    lv_obj_center(ok_label);
+    lv_obj_add_event_cb(ok, [](lv_event_t* event) {
+        auto* display = static_cast<LcdDisplay*>(lv_event_get_user_data(event));
+        if (!display || lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+        if (display->portal_dialog_ != nullptr) {
+            lv_obj_delete_async(display->portal_dialog_);   // called from the button's own event
+            display->portal_dialog_ = nullptr;
+        }
+    }, LV_EVENT_CLICKED, this);
 }
 
 void LcdDisplay::StartOtaPartitionRefresh() {
@@ -6126,7 +8203,7 @@ void LcdDisplay::ApplyOtaPartitionSnapshot(const OtaPartitionSwitcher::Snapshot&
         const bool active = inspected && info.running;
         const bool boot_target = inspected && info.boot && !info.running;
         lv_obj_set_style_bg_color(button, active ? kAccent
-                                                 : (boot_target ? lv_color_hex(0xD97706) : kCard),
+                                                 : (boot_target ? lv_color_hex(0xD97706) : kCardHi),
                                   0);
         lv_obj_set_style_text_color(button, active ? kOnAccent : kText, 0);
         if (info.selectable && !active && !boot_target) lv_obj_clear_state(button, LV_STATE_DISABLED);
@@ -6211,7 +8288,7 @@ void LcdDisplay::ShowOtaPartitionDialog(int index,
     lv_obj_add_flag(ota_partition_dialog_, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t* card = lv_obj_create(ota_partition_dialog_);
-    lv_obj_set_size(card, 390, 178);
+    lv_obj_set_size(card, std::min<int32_t>(390, LV_HOR_RES - 20), 178);
     lv_obj_center(card);
     lv_obj_set_style_bg_color(card, kCard, 0);
     lv_obj_set_style_border_width(card, 1, 0);
@@ -6230,8 +8307,8 @@ void LcdDisplay::ShowOtaPartitionDialog(int index,
     lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, 0);
 
     lv_obj_t* cancel = lv_btn_create(card);
-    lv_obj_set_size(cancel, 130, 40);
-    lv_obj_align(cancel, LV_ALIGN_BOTTOM_LEFT, 20, -18);
+    lv_obj_set_size(cancel, s_portrait ? 120 : 130, 40);
+    lv_obj_align(cancel, LV_ALIGN_BOTTOM_LEFT, s_portrait ? 0 : 20, -18);
     lv_obj_set_style_bg_color(cancel, kCardHi, 0);
     auto* cancel_label = lv_label_create(cancel);
     lv_label_set_text(cancel_label, "Cancel");
@@ -6243,9 +8320,10 @@ void LcdDisplay::ShowOtaPartitionDialog(int index,
     }, LV_EVENT_CLICKED, this);
 
     lv_obj_t* restart = lv_btn_create(card);
-    lv_obj_set_size(restart, 150, 40);
-    lv_obj_align(restart, LV_ALIGN_BOTTOM_RIGHT, -20, -18);
+    lv_obj_set_size(restart, s_portrait ? 120 : 150, 40);
+    lv_obj_align(restart, LV_ALIGN_BOTTOM_RIGHT, s_portrait ? 0 : -20, -18);
     lv_obj_set_style_bg_color(restart, kAccent, 0);
+    lv_obj_set_style_text_color(restart, kOnAccent, 0);
     auto* restart_label = lv_label_create(restart);
     lv_label_set_text(restart_label, "Restart");
     lv_obj_center(restart_label);
@@ -6325,7 +8403,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     // icon: mute button, slider, value. The other rows created here move to
     // the settings menu.
     lv_obj_set_size(quick_settings_panel_, 260, 60);
-    lv_obj_set_pos(quick_settings_panel_, 212, 38);
+    lv_obj_set_pos(quick_settings_panel_, s_portrait ? 52 : 212, 38);
     lv_obj_set_style_bg_color(quick_settings_panel_, ui_theme::Active().quick_bg, 0);
     lv_obj_set_style_bg_opa(quick_settings_panel_, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(quick_settings_panel_, 14, 0);
@@ -6355,7 +8433,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_t* close_label = lv_label_create(close_btn);
     lv_label_set_text(close_label, "X");
     set_quick_settings_font(close_label);
-    lv_obj_set_style_text_color(close_label, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(close_label, kText, 0);
     lv_obj_center(close_label);
 
     // Clock correction for a server time zone that differs from the user's:
@@ -6378,7 +8456,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
         lv_obj_t* caption = lv_label_create(button);
         lv_label_set_text(caption, text);
         set_quick_settings_font(caption);
-        lv_obj_set_style_text_color(caption, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_color(caption, kText, 0);
         lv_obj_center(caption);
         lv_obj_set_user_data(button, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
         lv_obj_add_event_cb(button, [](lv_event_t* e) {
@@ -6393,7 +8471,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_set_width(time_offset_label_, 112);
     lv_obj_set_style_text_align(time_offset_label_, LV_TEXT_ALIGN_CENTER, 0);
     set_quick_settings_font(time_offset_label_);
-    lv_obj_set_style_text_color(time_offset_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(time_offset_label_, kText, 0);
     lv_obj_align(time_offset_label_, LV_ALIGN_LEFT_MID, 50, 0);
     make_offset_button("+", 166, 1);
     UpdateTimeOffsetLabel();
@@ -6424,7 +8502,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     volume_mute_icon_ = lv_label_create(mute_btn);
     lv_label_set_text(volume_mute_icon_, MATERIAL_SYMBOLS_VOLUME_UP);
     lv_obj_set_style_text_font(volume_mute_icon_, &BUILTIN_ICON_FONT, 0);
-    lv_obj_set_style_text_color(volume_mute_icon_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(volume_mute_icon_, kText, 0);
     lv_obj_center(volume_mute_icon_);
     lv_obj_add_event_cb(mute_btn, [](lv_event_t* e) {
         auto display = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
@@ -6449,7 +8527,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     volume_val_label_ = lv_label_create(vol_row);
     lv_label_set_text_fmt(volume_val_label_, "%d%%", cur_vol);
     set_quick_settings_font(volume_val_label_);
-    lv_obj_set_style_text_color(volume_val_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(volume_val_label_, kText, 0);
     lv_obj_set_width(volume_val_label_, 46);
     lv_obj_set_style_text_align(volume_val_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(volume_val_label_, LV_ALIGN_RIGHT_MID, -6, 0);
@@ -6489,7 +8567,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_set_width(bright_icon, 100);
     lv_obj_set_style_pad_left(bright_icon, 4, 0);
     set_quick_settings_font(bright_icon);
-    lv_obj_set_style_text_color(bright_icon, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(bright_icon, kText, 0);
     lv_obj_align(bright_icon, LV_ALIGN_LEFT_MID, 0, 0);
 
     brightness_slider_ = lv_slider_create(bright_row);
@@ -6506,7 +8584,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     brightness_val_label_ = lv_label_create(bright_row);
     lv_label_set_text_fmt(brightness_val_label_, "%d%%", cur_bright);
     set_quick_settings_font(brightness_val_label_);
-    lv_obj_set_style_text_color(brightness_val_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(brightness_val_label_, kText, 0);
     lv_obj_align(brightness_val_label_, LV_ALIGN_LEFT_MID, 330, 0);
 
     lv_obj_add_event_cb(brightness_slider_, [](lv_event_t* e) {
@@ -6612,10 +8690,10 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_set_size(ha_settings_button_, 150, 40);
     lv_obj_align(ha_settings_button_, LV_ALIGN_LEFT_MID, 10, 0);
     lv_obj_set_style_radius(ha_settings_button_, 10, 0);
-    lv_obj_set_style_bg_color(ha_settings_button_, kCard, 0);
+    lv_obj_set_style_bg_color(ha_settings_button_, kCardHi, 0);
     lv_obj_set_style_border_width(ha_settings_button_, 0, 0);
     auto* ha_caption = lv_label_create(ha_settings_button_);
-    lv_label_set_text(ha_caption, Lang::Strings::UI_SET_UP);
+    lv_label_set_text(ha_caption, Lang::Strings::UI_WEB_PORTAL);   // the web portal: Home Assistant and my radio stations
     set_quick_settings_font(ha_caption);
     lv_obj_set_style_text_color(ha_caption, kText, 0);
     lv_obj_center(ha_caption);
@@ -6631,7 +8709,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
         lv_obj_set_size(*target, 96, 40);
         lv_obj_align(*target, LV_ALIGN_LEFT_MID, x, 0);
         lv_obj_set_style_radius(*target, 10, 0);
-        lv_obj_set_style_bg_color(*target, kCard, 0);
+        lv_obj_set_style_bg_color(*target, kCardHi, 0);
         lv_obj_set_style_border_width(*target, 0, 0);
         auto* caption = lv_label_create(*target);
         lv_label_set_text(caption, text);
@@ -6679,7 +8757,7 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_set_size(ota_check_button_, 104, 40);
     lv_obj_align(ota_check_button_, LV_ALIGN_LEFT_MID, 178, 0);
     lv_obj_set_style_radius(ota_check_button_, 10, 0);
-    lv_obj_set_style_bg_color(ota_check_button_, kCard, 0);
+    lv_obj_set_style_bg_color(ota_check_button_, kCardHi, 0);
     ota_check_button_label_ = lv_label_create(ota_check_button_);
     lv_label_set_text(ota_check_button_label_, Lang::Strings::UI_CHECK);
     set_quick_settings_font(ota_check_button_label_);
@@ -6706,27 +8784,106 @@ void LcdDisplay::SetupQuickSettingsOverlay(lv_obj_t* parent) {
     lv_obj_add_event_cb(ota_update_button_, [](lv_event_t* e) {
         if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
         auto* display = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
-        if (!display || display->ota_install_requested_ ||
-            !CustomOtaPolicy::IsUpdateAvailable()) {
-            return;
-        }
-        const auto& metadata = CustomOtaPolicy::GetStableUpdateMetadata();
-        if (metadata.version[0] == '\0' || metadata.size == 0 || metadata.sha256[0] == '\0' ||
-            metadata.url[0] == '\0' || metadata.board[0] == '\0' || metadata.chip[0] == '\0' ||
-            metadata.language_change || strcmp(metadata.language, CustomOtaPolicy::LanguageKey()) != 0) {
-            ESP_LOGW(TAG, "OTA_UI_INSTALL_REJECTED reason=invalid_metadata");
-            return;
-        }
-        display->ota_install_requested_ = true;
-        lv_obj_add_state(display->ota_update_button_, LV_STATE_DISABLED);
-        lv_label_set_text(display->ota_update_button_label_, Lang::Strings::UI_RESTARTING);
-        ESP_LOGI(TAG, "OTA_UI_INSTALL_TAP version=%s", metadata.version);
-        if (!CustomOtaPolicy::RequestFirmwareInstall()) {
-            display->ota_install_requested_ = false;
-            lv_obj_clear_state(display->ota_update_button_, LV_STATE_DISABLED);
-            lv_label_set_text(display->ota_update_button_label_, Lang::Strings::UI_UPDATE);
-        }
+        if (display) display->RequestOtaInstall();
     }, LV_EVENT_CLICKED, this);
+}
+
+// Runs in the LVGL task (a click on Update in the settings or in the notes dialog).
+void LcdDisplay::RequestOtaInstall() {
+    if (ota_install_requested_ || !ota_update_button_ || !CustomOtaPolicy::IsUpdateAvailable()) return;
+    const auto& metadata = CustomOtaPolicy::GetStableUpdateMetadata();
+    if (metadata.version[0] == '\0' || metadata.size == 0 || metadata.sha256[0] == '\0' ||
+        metadata.url[0] == '\0' || metadata.board[0] == '\0' || metadata.chip[0] == '\0' ||
+        metadata.language_change || strcmp(metadata.language, CustomOtaPolicy::LanguageKey()) != 0) {
+        ESP_LOGW(TAG, "OTA_UI_INSTALL_REJECTED reason=invalid_metadata");
+        return;
+    }
+    ota_install_requested_ = true;
+    lv_obj_add_state(ota_update_button_, LV_STATE_DISABLED);
+    lv_label_set_text(ota_update_button_label_, Lang::Strings::UI_RESTARTING);
+    ESP_LOGI(TAG, "OTA_UI_INSTALL_TAP version=%s", metadata.version);
+    if (!CustomOtaPolicy::RequestFirmwareInstall()) {
+        ota_install_requested_ = false;
+        lv_obj_clear_state(ota_update_button_, LV_STATE_DISABLED);
+        lv_label_set_text(ota_update_button_label_, Lang::Strings::UI_UPDATE);
+    }
+}
+
+void LcdDisplay::ShowUpdateNotesDialog(const char* version, const char* notes) {
+    if (avatar_dialog_ != nullptr) return;  // another dialog is open: the settings row still offers the update
+    ESP_LOGI(TAG, "OTA_UI_NOTES_DIALOG version=%s notes=%u", version, static_cast<unsigned>(strlen(notes)));
+    avatar_dialog_ = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(avatar_dialog_, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_style_bg_color(avatar_dialog_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(avatar_dialog_, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(avatar_dialog_, 0, 0);
+    lv_obj_set_style_pad_all(avatar_dialog_, 0, 0);
+    lv_obj_add_flag(avatar_dialog_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(avatar_dialog_, LV_OBJ_FLAG_SCROLLABLE);
+
+    const int32_t card_w = std::min<int32_t>(440, LV_HOR_RES - 20);
+    const int32_t card_h = LV_VER_RES - 20;
+    lv_obj_t* card = lv_obj_create(avatar_dialog_);
+    lv_obj_set_size(card, card_w, card_h);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, kCard, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, kAccent, 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* title = lv_label_create(card);
+    lv_label_set_text_fmt(title, Lang::Strings::UI_UPDATE_NOTES_TITLE, version);
+    lv_obj_set_style_text_font(title, &font_noto_sans_radio_16_4, 0);
+    lv_obj_set_style_text_color(title, kAccent, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
+
+    // The notes scroll when they are longer than the card.
+    constexpr int32_t kNotesTop = 40;
+    constexpr int32_t kNotesButtons = 64;
+    lv_obj_t* body = lv_obj_create(card);
+    lv_obj_set_size(body, card_w - 24, card_h - kNotesTop - kNotesButtons);
+    lv_obj_set_pos(body, 12, kNotesTop);
+    lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(body, 0, 0);
+    lv_obj_set_style_pad_all(body, 0, 0);
+    lv_obj_set_scroll_dir(body, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(body, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(body, kAccent, LV_PART_SCROLLBAR);
+    lv_obj_t* text = lv_label_create(body);
+    lv_obj_set_width(text, card_w - 32);
+    lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(text, notes[0] != '\0' ? notes : Lang::Strings::UI_UPDATE_NO_NOTES);
+    lv_obj_set_style_text_font(text, &font_noto_sans_radio_14_4, 0);
+    lv_obj_set_style_text_color(text, notes[0] != '\0' ? kText : kMuted, 0);
+
+    auto make_button = [this, card, card_w](const char* caption, bool update) {
+        lv_obj_t* button = lv_btn_create(card);
+        lv_obj_set_size(button, std::min<int32_t>(140, (card_w - 44) / 2), 40);
+        lv_obj_align(button, update ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, update ? -16 : 16, -12);
+        lv_obj_set_style_bg_color(button, update ? kAccent : kCardHi, 0);
+        lv_obj_set_style_radius(button, 8, 0);
+        lv_obj_set_style_shadow_width(button, 0, 0);
+        lv_obj_t* label = lv_label_create(button);
+        lv_label_set_text(label, caption);
+        lv_obj_set_style_text_font(label, &font_noto_sans_radio_16_4, 0);
+        lv_obj_set_style_text_color(label, update ? kOnAccent : kText, 0);
+        lv_obj_center(label);
+        // Unary + turns both lambdas into plain function pointers of one type.
+        lv_obj_add_event_cb(button, update ? +[](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            if (!self) return;
+            self->CloseAvatarDialog();
+            self->RequestOtaInstall();
+        } : +[](lv_event_t* e) {
+            auto self = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+            if (self) self->CloseAvatarDialog();
+        }, LV_EVENT_CLICKED, this);
+    };
+    make_button(Lang::Strings::UI_CANCEL, false);
+    make_button(Lang::Strings::UI_UPDATE, true);
 }
 
 bool LcdDisplay::IsStationFavorite(const std::string& uuid) {
@@ -6735,7 +8892,9 @@ bool LcdDisplay::IsStationFavorite(const std::string& uuid) {
         favorite_station_uuid_[0] = '\0';
         return false;
     }
-    if (!favorite_station_cached_ || uuid != favorite_station_uuid_) {
+    // The favorites also change by voice: the answer is kept only until the next change.
+    if (!favorite_station_cached_ || uuid != favorite_station_uuid_ ||
+        favorite_station_revision_ != RadioStorage::GetInstance().GetFavoritesRevision()) {
         SetStationFavoriteCache(uuid, RadioStorage::GetInstance().ContainsFavoriteUuid(uuid));
     }
     return favorite_station_is_favorite_;
@@ -6745,5 +8904,6 @@ void LcdDisplay::SetStationFavoriteCache(const std::string& uuid, bool is_favori
     std::strncpy(favorite_station_uuid_, uuid.c_str(), sizeof(favorite_station_uuid_) - 1);
     favorite_station_uuid_[sizeof(favorite_station_uuid_) - 1] = '\0';
     favorite_station_cached_ = !uuid.empty();
+    favorite_station_revision_ = RadioStorage::GetInstance().GetFavoritesRevision();
     favorite_station_is_favorite_ = is_favorite;
 }

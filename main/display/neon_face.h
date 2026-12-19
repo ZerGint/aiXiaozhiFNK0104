@@ -27,6 +27,8 @@ public:
     // centred in `parent` (size parent_width x parent_height).
     bool Initialize(lv_obj_t* parent, int parent_width, int parent_height, int width);
     bool IsInitialized() const { return buffers_[0] != nullptr; }
+    // The theme changed: draw the eyes again in its colour (LVGL task).
+    void Redraw() { dirty_ = true; }
     lv_obj_t* Root() const { return root_; }
 
     void Update(uint32_t now_ms);

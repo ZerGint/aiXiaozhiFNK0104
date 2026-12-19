@@ -6,6 +6,7 @@
 
 #include "application.h"
 #include "audio_service.h"
+#include "bandcamp_music.h"
 #include "media_player.h"
 #include "settings.h"
 
@@ -17,6 +18,7 @@
 #include <freertos/idf_additions.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <random>
 
@@ -89,12 +91,50 @@ const std::vector<const char*>& AudiusMusic::Genres() {
 }
 
 AudiusMusic& AudiusMusic::GetInstance() {
-    static AudiusMusic instance;
+    static AudiusMusic instance(Source::Audius);
     return instance;
+}
+
+AudiusMusic& AudiusMusic::Bandcamp() {
+    static AudiusMusic instance(Source::Bandcamp);
+    return instance;
+}
+
+AudiusMusic* AudiusMusic::ForTrack(const RadioStationInfo& station) {
+    if (IsAudiusTrack(station)) return &GetInstance();
+    if (BandcampMusic::IsBandcampTrack(station)) return &Bandcamp();
+    return nullptr;
+}
+
+namespace {
+// 0 off, 1 on, 2 not read yet. Read once from NVS by the first caller (the screen, built by the main task); written
+// to NVS by the main loop only.
+std::atomic<uint8_t> g_source_enabled[2] = {2, 2};
+}  // namespace
+
+bool AudiusMusic::SourceEnabled(Source source) {
+    auto& cached = g_source_enabled[static_cast<int>(source)];
+    uint8_t value = cached.load();
+    if (value == 2) {
+        value = Settings(source == Source::Audius ? "audius" : "bandcamp").GetBool("on", true) ? 1 : 0;
+        cached.store(value);
+    }
+    return value == 1;
+}
+
+void AudiusMusic::SetSourceEnabled(Source source, bool enabled) {
+    g_source_enabled[static_cast<int>(source)].store(enabled ? 1 : 0);
+    Application::GetInstance().Schedule([source, enabled]() {
+        Settings(source == Source::Audius ? "audius" : "bandcamp", true).SetBool("on", enabled);
+    });
 }
 
 std::string AudiusMusic::StreamUrl(const std::string& id) {
     return std::string(AUDIUS_API "/tracks/") + UrlEncode(id) + "/stream?app_name=" AUDIUS_APP;
+}
+
+std::string AudiusMusic::TrackUrl(const std::string& id) const {
+    return source_ == Source::Audius ? StreamUrl(id) : id;  // Bandcamp: the track page, read when it starts
 }
 
 bool AudiusMusic::IsAudiusTrack(const RadioStationInfo& station) {
@@ -102,10 +142,12 @@ bool AudiusMusic::IsAudiusTrack(const RadioStationInfo& station) {
 }
 
 void AudiusMusic::Start() {
+    SourceEnabled(source_);  // read here, by the main task
     std::lock_guard<std::mutex> lock(mutex_);
-    Settings settings("audius");
+    Settings settings(Space());
     mood_ = settings.GetString("mood");
     genre_ = settings.GetString("genre");
+    if (source_ == Source::Bandcamp) words_ = settings.GetString("words");  // the last search is the list
     saved_offset_ = std::max<int32_t>(0, settings.GetInt("pos", 0));
     shuffle_ = settings.GetBool("shuffle", false);
     repeat_ = settings.GetBool("repeat", false);
@@ -114,20 +156,23 @@ void AudiusMusic::Start() {
 
 // NVS is written only by the main loop: the stacks of the other tasks may be in PSRAM, which flash access forbids.
 void AudiusMusic::SaveLocked() {
-    Application::GetInstance().Schedule(
-        [mood = mood_, genre = genre_, offset = saved_offset_, shuffle = shuffle_, repeat = repeat_]() {
-            Settings settings("audius", true);
-            if (settings.GetString("mood") != mood) settings.SetString("mood", mood);
-            if (settings.GetString("genre") != genre) settings.SetString("genre", genre);
-            if (settings.GetInt("pos", 0) != offset) settings.SetInt("pos", offset);
-            if (settings.GetBool("shuffle", false) != shuffle) settings.SetBool("shuffle", shuffle);
-            if (settings.GetBool("repeat", false) != repeat) settings.SetBool("repeat", repeat);
-        });
+    Application::GetInstance().Schedule([space = Space(), bandcamp = source_ == Source::Bandcamp, words = words_,
+                                         mood = mood_, genre = genre_, offset = saved_offset_, shuffle = shuffle_,
+                                         repeat = repeat_]() {
+        Settings settings(space, true);
+        if (bandcamp && settings.GetString("words") != words) settings.SetString("words", words);
+        if (settings.GetString("mood") != mood) settings.SetString("mood", mood);
+        if (settings.GetString("genre") != genre) settings.SetString("genre", genre);
+        if (settings.GetInt("pos", 0) != offset) settings.SetInt("pos", offset);
+        if (settings.GetBool("shuffle", false) != shuffle) settings.SetBool("shuffle", shuffle);
+        if (settings.GetBool("repeat", false) != repeat) settings.SetBool("repeat", repeat);
+    });
 }
 
 AudiusMusic::Snapshot AudiusMusic::GetSnapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return {tracks_, mood_, genre_, loading_, failed_, revision_, unavailable_};
+    return {tracks_, mood_, genre_, loading_, failed_, revision_, unavailable_,
+            source_ == Source::Bandcamp && words_.empty() && tracks_.empty() && !loading_};
 }
 
 uint32_t AudiusMusic::Revision() {
@@ -138,6 +183,7 @@ uint32_t AudiusMusic::Revision() {
 void AudiusMusic::EnsureLoaded() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (loaded_ || loading_) return;
+    if (source_ == Source::Bandcamp && words_.empty()) return;  // nothing was asked for yet
     Job job;
     job.question = {words_, mood_, genre_, saved_offset_};
     SubmitLocked(std::move(job));
@@ -161,7 +207,12 @@ void AudiusMusic::Refresh() {
     std::lock_guard<std::mutex> lock(mutex_);
     Job job;
     job.question = {words_, mood_, genre_, offset_};  // a failed or a missing list: ask the same again
-    if (loaded_ && !failed_) {
+    if (source_ == Source::Bandcamp) {
+        if (words_.empty()) return;
+        // One answer of up to 50 tracks: the button turns to the following 10 (after the last, the first).
+        if (loaded_ && !failed_) job.question.offset = next_offset_;
+        else job.question.fresh = true;
+    } else if (loaded_ && !failed_) {
         job.question.random_page = true;
         job.question.skip_played = true;
         job.question.offset = static_cast<int>(esp_random() % 20 + 1) * kPageSize;
@@ -218,6 +269,7 @@ void AudiusMusic::Worker() {
 // One request. False: no usable answer. `raw_count` is the number of results the answer held (0 also for a place past
 // the end of the list, which Audius may answer with an error 400).
 bool AudiusMusic::Fetch(const Question& question, int offset, std::vector<AudiusTrack>* tracks, int* raw_count) {
+    if (source_ == Source::Bandcamp) return FetchBandcamp(question, offset, tracks, raw_count);
     tracks->clear();
     *raw_count = 0;
     std::string url;
@@ -259,11 +311,40 @@ bool AudiusMusic::Fetch(const Question& question, int offset, std::vector<Audius
     return ParseAudiusTracks(body.data(), body.size(), offset, tracks, raw_count);
 }
 
+// Bandcamp: the whole answer is asked for once per words (or when `fresh`); a page is cut from it. A place past the end
+// gives an empty page, as an Audius answer does.
+bool AudiusMusic::FetchBandcamp(const Question& question, int offset, std::vector<AudiusTrack>* tracks,
+                                int* raw_count) {
+    tracks->clear();
+    *raw_count = 0;
+    if (question.words.empty()) return false;
+    bool kept = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        kept = !question.fresh && answer_words_ == question.words && !answer_.empty();
+    }
+    if (!kept) {
+        std::vector<AudiusTrack> answer;
+        if (!BandcampMusic::SearchTracks(question.words, &answer)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        answer_words_ = question.words;
+        answer_ = std::move(answer);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (offset < 0 || offset >= static_cast<int>(answer_.size())) return true;
+    const int end = std::min<int>(static_cast<int>(answer_.size()), offset + kPageSize);
+    tracks->assign(answer_.begin() + offset, answer_.begin() + end);
+    *raw_count = end - offset;
+    return true;
+}
+
 // The page that answers the question: a place past the end or a page without anything to play is asked again elsewhere.
-bool AudiusMusic::LoadPage(const Question& question, Page* page) {
+bool AudiusMusic::LoadPage(const Question& asked, Page* page) {
+    Question question = asked;
     int offset = question.offset;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (!Fetch(question, offset, &page->tracks, &page->raw)) return false;
+        question.fresh = false;  // the other pages come from the same answer
         if (page->raw == 0) {  // past the end: a random choice looks nearer, the queue starts over
             if (offset == 0) return false;
             offset = question.random_page ? offset / 2 / kPageSize * kPageSize : 0;
@@ -294,7 +375,8 @@ void AudiusMusic::ApplyLocked(const Question& question, Page page) {
     next_offset_ = page.offset + page.raw;
     tracks_ = std::move(page.tracks);
     RebuildOrderLocked(-1);
-    if (words_.empty()) {  // a search by words is not a place to come back to
+    // A search by words is not a place to come back to; on Bandcamp the last search is the list.
+    if (words_.empty() || source_ == Source::Bandcamp) {
         saved_offset_ = offset_;
         SaveLocked();
     }
@@ -332,6 +414,7 @@ void AudiusMusic::RunJob(Job job) {
 bool AudiusMusic::Search(const std::string& words, const std::string& mood, const std::string& genre,
                          std::vector<AudiusTrack>* tracks) {
     Question question{words, mood, genre};
+    question.fresh = source_ == Source::Bandcamp;  // a voice search asks the site again
     uint32_t serial = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -383,7 +466,7 @@ RadioStationInfo AudiusMusic::TakeLocked(size_t index) {
         if (played_.size() >= kMaxPlayed) played_.erase(played_.begin());
         played_.push_back(track.id);
     }
-    if (words_.empty()) {  // the place reached: the next start goes on after this track
+    if (words_.empty() && source_ == Source::Audius) {  // the place reached: the next start goes on after this track
         const int place = shuffle_ ? offset_ : track.position + 1;
         if (place != saved_offset_) {
             saved_offset_ = place;
@@ -391,11 +474,11 @@ RadioStationInfo AudiusMusic::TakeLocked(size_t index) {
         }
     }
     RadioStationInfo station;
-    station.url_resolved = StreamUrl(track.id);
+    station.url_resolved = TrackUrl(track.id);
     station.name = track.title;
     station.artist = track.artist;
     station.codec = "mp3";
-    station.bitrate = 320;
+    station.bitrate = source_ == Source::Audius ? 320 : 128;
     station.online_track = true;
     station.duration_ms = track.duration_s * 1000;
     station.cover_url = track.cover_url;

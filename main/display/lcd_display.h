@@ -6,6 +6,7 @@
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
 // The AI face: anime face or neon eyes (chosen in Settings).
 #include "fnk_face.h"
+#include "flip_clock.h"
 #endif
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
 #include "media/cover_art.h"
@@ -33,6 +34,8 @@ namespace OtaPartitionSwitcher {
 struct Snapshot;
 struct PartitionInfo;
 }
+
+class AudiusMusic;
 
 class LcdDisplay : public LvglDisplay {
 protected:
@@ -70,18 +73,27 @@ protected:
     lv_obj_t* avatar_buttons_[2] = {};
     lv_obj_t* avatar_dialog_ = nullptr;
     bool avatar_pending_neon_ = false;
-    int theme_pending_ = 0;
     // The GEN tab (generated music), chosen in Settings > Screen and read at
     // start (NVS display/gen_tab); without it the navigation has 3 buttons.
     bool gen_tab_enabled_ = false;
     lv_obj_t* settings_gen_button_ = nullptr;
     void ApplyGenTab();
+    // Settings > Screen > Orientation (ES3C40P): NVS display/portrait, a restart applies it.
+    void ApplyOrientation();
+    // Settings > Screen > Screen frequency: NVS display/slow_bus, a restart applies it.
+    void ApplyBusClock();
     // Speaker amplifier (Settings > Sound): built-in or external, applied
     // at start (NVS audio/external_amp).
     lv_obj_t* settings_amp_buttons_[2] = {};
     bool amp_pending_external_ = false;
     void SelectAmplifier(bool external);
     void ApplyAmplifier();
+    // External output (Settings > Sound): MAX98357A mono amplifier or
+    // PCM5102A stereo DAC, applied at start (NVS audio/external_dac).
+    lv_obj_t* settings_dac_buttons_[2] = {};
+    bool dac_pending_stereo_ = false;
+    void SelectExternalDac(bool stereo_dac);
+    void ApplyExternalDac();
     // Microphone (Settings > Sound): built-in or external I2S, applied at
     // start (NVS audio/external_mic); its gain applies at once.
     lv_obj_t* settings_mic_input_buttons_[2] = {};
@@ -90,9 +102,23 @@ protected:
     void SelectMicInput(bool external);
     void ApplyMicInput();
     void StepMicGain(int direction);
+    // Screen rotation (Settings > Screen): 0 or 180 degrees, NVS display/rotate180,
+    // applied at once (the panel turns in hardware, LVGL turns the touch points).
+    lv_obj_t* settings_rotation_buttons_[2] = {};
+    void SelectRotation(bool rotated);
     // Interface language (Settings > System): installs the build of another
     // language through the normal update path; user settings stay in NVS.
-    lv_obj_t* settings_language_buttons_[2] = {};
+    // The current language; a tap opens the list above it (the card is at
+    // the bottom of the page). The list exists only while open.
+    lv_obj_t* settings_language_button_ = nullptr;
+    lv_obj_t* settings_language_popup_ = nullptr;
+    void ToggleLanguagePopup();
+    void CloseLanguagePopup();
+    // A list of choices above a settings button (language, wake word): rows
+    // carry their index as user data and call on_pick with this display.
+    lv_obj_t* OpenChoicePopup(lv_obj_t* page, lv_obj_t* anchor, int width, const char* const* names, int count,
+                              int current, lv_event_cb_t on_pick);
+    lv_obj_t* MakeChoiceButton(lv_obj_t* parent, int width);
     lv_obj_t* settings_language_status_ = nullptr;
     int language_pending_ = -1;
     bool language_check_in_progress_ = false;
@@ -103,8 +129,27 @@ protected:
     void CancelLanguage();
     void RefreshLanguageChoice();
     void SelectAvatar(bool neon);
+    void FitFaceRoot();
+    // The AI panel, its subtitle strip and text: black/white in the dark
+    // mode, the weather panel's colour and the theme text in the light one.
+    lv_obj_t* ai_center_ = nullptr;
+    void ApplyAiPanelColours();  // ES3C28P: the 240 px anime face scaled to its 160 px box
     void SelectTheme(int index);
-    void ApplyTheme();
+    lv_obj_t* settings_theme_buttons_[4] = {};
+    void RefreshThemeChoice();
+    // Dark, light or auto (Settings > Screen, NVS display/theme_mode): applied
+    // at once by recolouring what is on screen. Auto follows day and night
+    // like the sun and moon of the weather widget.
+    lv_obj_t* settings_theme_mode_buttons_[3] = {};
+    uint8_t theme_mode_tick_ = 0;
+    void SelectThemeMode(int mode);
+    void UpdateThemeMode(bool force);
+    void ApplyLightMode(bool light);
+    void ApplyPalette(int index, bool light);
+    // The top bar, its status icons and the container in the FNK colours
+    // (once in SetupUI; the palette swap keeps them up to date after that).
+    void ApplyFnkChrome();
+    void RefreshThemeModeChoice();
     // Screensaver (replaces auto dimming): clock, date, weather and the
     // playing source, drifting slowly over the whole screen.
     lv_obj_t* saver_root_ = nullptr;
@@ -116,6 +161,12 @@ protected:
     lv_obj_t* saver_condition_ = nullptr;
     lv_obj_t* saver_radio_icon_ = nullptr;
     lv_obj_t* saver_music_icon_ = nullptr;
+    // Settings > Screen: 0 this clock with the weather, 1 the flip clock.
+    FlipClock saver_flip_;
+    lv_obj_t* saver_flip_icon_ = nullptr;
+    int saver_style_ = 0;
+    lv_obj_t* saver_style_buttons_[2] = {};
+    void SelectScreensaver(int style);
     bool saver_active_ = false;
     bool saver_panel_off_ = false;
     uint32_t saver_shown_ms_ = 0;
@@ -132,8 +183,12 @@ protected:
     void (LcdDisplay::*restart_cancel_)() = nullptr;
     void ShowRestartDialog(const char* text, void (LcdDisplay::*apply)(), void (LcdDisplay::*cancel)());
     // Wake word (Settings > Sound): the words whose models are present.
-    lv_obj_t* settings_wake_dropdown_ = nullptr;
-    int settings_wake_options_[8] = {};
+    lv_obj_t* settings_wake_button_ = nullptr;
+    lv_obj_t* settings_wake_popup_ = nullptr;
+    void ToggleWakePopup();
+    void CloseWakePopup();
+    void PickWakeOption(int option);
+    int settings_wake_options_[16] = {};
     int settings_wake_option_count_ = 0;
     int wake_pending_index_ = -1;
     void RefreshWakeWordChoice();
@@ -164,6 +219,10 @@ protected:
     lv_obj_t* ota_update_button_label_ = nullptr;
     bool ota_install_requested_ = false;
     bool ota_check_in_progress_ = false;
+    // After a manual check finds an update: what is new since this version with
+    // the buttons Update and Cancel. Uses the one dialog slot (avatar_dialog_).
+    void ShowUpdateNotesDialog(const char* version, const char* notes);
+    void RequestOtaInstall();
     lv_obj_t* media_status_label_ = nullptr;
     lv_obj_t* media_title_label_ = nullptr;
     lv_obj_t* media_header_label_ = nullptr;
@@ -181,7 +240,12 @@ protected:
     uint8_t auto_brightness_timeout_index_ = 2;
     uint32_t last_display_activity_ms_ = 0;
 
-    lv_obj_t* nav_buttons_[4] = {};
+    // AI, radio, music, GEN; the second menu behind the last button: notes, text.
+    lv_obj_t* nav_buttons_[6] = {};
+    lv_obj_t* nav_more_button_ = nullptr;  // "..." opens the second menu, the arrow goes back
+    lv_obj_t* nav_more_dots_[3] = {};
+    bool nav_extra_ = false;  // the second menu is open
+    void UpdateNavButtons();
     lv_obj_t* firmware_version_label_ = nullptr;
     // Full-screen settings menu (below the top status bar).
     lv_obj_t* settings_button_ = nullptr;
@@ -201,7 +265,7 @@ protected:
     lv_obj_t* settings_wifi_signal_label_ = nullptr;
     // Weather source (Settings > Network): Open-Meteo / MET Norway and the
     // attribution of the data on screen.
-    lv_obj_t* settings_weather_buttons_[2] = {};
+    lv_obj_t* settings_weather_buttons_[3] = {};  // index = WeatherService provider
     lv_obj_t* settings_weather_credit_ = nullptr;
     lv_obj_t* settings_wifi_ip_label_ = nullptr;
     lv_obj_t* settings_volume_slider_ = nullptr;
@@ -219,6 +283,10 @@ protected:
     lv_obj_t* nav_gen_icon_ = nullptr;
     lv_obj_t* nav_radio_receiver_ = nullptr;
     std::vector<lv_obj_t*> nav_icon_parts_[2];
+    // Radio / music icon parts live in these boxes, so the icon alone pulses
+    // while its source plays (the button stays still).
+    lv_obj_t* nav_icon_boxes_[2] = {};
+    void SetNavPulse(lv_obj_t* target, bool on, bool image);
     int nav_ai_mode_ = -1;
     int nav_media_active_mask_ = -1;
     lv_obj_t* top_time_label_ = nullptr;
@@ -226,12 +294,51 @@ protected:
     lv_obj_t* time_offset_label_ = nullptr;
     int top_clock_minute_key_ = -1;  // last minute shown in top_time_label_
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    // The pages of the second menu (notes, text files): built when their tab
+    // opens, deleted when it closes. And the window of a reminder whose time
+    // has come.
+    lv_obj_t* extra_page_ = nullptr;
+    lv_obj_t* reminder_window_ = nullptr;
+    // The countdown timer stands over the weather while it runs.
+    lv_obj_t* weather_card_ = nullptr;
+    lv_obj_t* timer_panel_ = nullptr;
+    lv_obj_t* timer_time_label_ = nullptr;
+    lv_obj_t* timer_name_label_ = nullptr;
+    lv_obj_t* timer_bar_ = nullptr;
+    int timer_shown_ = 0;
+    // On the screensaver it stands in for the weather too.
+    std::string saver_timer_text_;
+    lv_obj_t* saver_timer_ = nullptr;
+    lv_obj_t* saver_timer_digits_[7] = {};  // "1:04:59"
+    lv_obj_t* saver_timer_name_ = nullptr;
+    void DrawSaverTimer(const std::string& time, const char* name, int32_t height);
+    void UpdateTimerPanel();
+    void StopTimer();
+    int reminder_id_ = 0;
+    int note_to_delete_ = 0;
+    uint32_t notes_generation_ = 0;
+    uint32_t notes_ring_count_ = 0;
+    int64_t notes_day_ = 0;
+    uint32_t text_list_generation_ = 0;
+    bool text_list_requested_ = false;
+    void UpdateExtraUi();
+    void ShowExtraPage(int tab_index);
+    void FillExtraPage();
+    void FillNotesPage();
+    void FillTextPage();
+    void ExtraPageHeader(const char* title, const char* side);
+    void ExtraPageHint(const char* text);
+    lv_obj_t* ExtraPageList();
+    lv_obj_t* ExtraPageRow(lv_obj_t* list, int index, int height);
+    void UpdateReminderWindow();
+    void DeleteChosenNote();
     lv_obj_t* network_ip_label_ = nullptr;
     lv_obj_t* ha_status_label_ = nullptr;
     lv_obj_t* ha_settings_button_ = nullptr;
     lv_obj_t* ota0_partition_button_ = nullptr;
     lv_obj_t* ota1_partition_button_ = nullptr;
     lv_obj_t* ota_partition_dialog_ = nullptr;
+    lv_obj_t* portal_dialog_ = nullptr;   // the address of the web portal, with OK
     int ota_partition_dialog_index_ = -1;
     bool ota_partition_switch_in_progress_ = false;
 #endif
@@ -245,10 +352,10 @@ protected:
     lv_obj_t* media_play_button_ = nullptr;
     lv_obj_t* media_prev_button_ = nullptr;
     lv_obj_t* media_next_button_ = nullptr;
-    lv_obj_t* radio_favorites_button_ = nullptr;
-    bool radio_favorites_only_ = false;
-    lv_obj_t* weather_wind_arrow_ = nullptr;
-    lv_obj_t* weather_forecast_day_labels_[2] = {};
+    lv_obj_t* radio_tab_buttons_[3] = {};   // All / My / Favorites (the favorites of both lists together)
+    int radio_tab_ = 0;
+    int radio_visible_tab_ = -1;
+    uint32_t radio_manual_generation_ = 0;
     void LayoutMediaSecondaryRow();
     bool media_online_shown_ = false;
     // Square left of the player title: cover art or spectrum, a tap switches
@@ -299,26 +406,36 @@ protected:
     std::string media_list_playing_;
     void FinishMediaList(const std::string& key, const std::string& playing, lv_obj_t* playing_row, int32_t scroll);
 #if CONFIG_FNK_AUDIUS_MUSIC
-    // The list of the player: music of the card, or Audius, chosen by the switch above it (NVS audius/source).
-    bool audius_source_ = false;
-    bool audius_center_ = false;  // the transport buttons act on Audius: its track, or its list while nothing plays
-    bool audius_layout_ = false;
+    // The list of the player: music of the card, Audius or Bandcamp, chosen by the switch above it (NVS audius/src;
+    // the older audius/source said only "Audius or not"). A source switched off in the settings is not offered.
+    enum PlayerSource : int { kPlayerSd = 0, kPlayerAudius = 1, kPlayerBandcamp = 2 };
+    int player_source_ = kPlayerSd;
+    bool audius_center_ = false;  // the transport buttons act on a list: its track, or the shown list while nothing plays
+    AudiusMusic* center_list_ = nullptr;  // that list
+    int audius_layout_ = 0;  // the list panel: 0 a page list, 1 under the Audius buttons, 2 under the switch only
     uint32_t audius_shown_revision_ = 0;
     lv_obj_t* source_sd_button_ = nullptr;
     lv_obj_t* source_audius_button_ = nullptr;
+    lv_obj_t* source_bandcamp_button_ = nullptr;
     lv_obj_t* audius_refresh_button_ = nullptr;
     lv_obj_t* audius_mood_button_ = nullptr;
     lv_obj_t* audius_genre_button_ = nullptr;
     lv_obj_t* audius_picker_ = nullptr;  // the choice of a mood or a genre, over the right panel
     bool audius_picking_mood_ = false;
     std::vector<std::string> audius_ids_;  // the tracks of the rows
-    bool AudiusListShown() const { return audius_source_ && media_browser_mode_ == MediaBrowserMode::Player; }
+    bool AudiusListShown() const {
+        return player_source_ != kPlayerSd && media_browser_mode_ == MediaBrowserMode::Player;
+    }
+    AudiusMusic& ShownList() const;  // the list of the chosen online source
     void CreateAudiusControls();
     void ApplyAudiusLayout();
     void RefreshAudiusList();
-    void SelectPlayerSource(bool audius);
+    void SelectPlayerSource(int source);
     void OpenAudiusPicker(bool moods);
     void CloseAudiusPicker();
+    lv_obj_t* settings_source_buttons_[2][2] = {};  // Sound settings: Audius, Bandcamp x on, off
+    void SetMusicSourceEnabled(int source, bool enabled);
+    void ShowMusicSourceChoice();
 #endif
     int radio_page_ = 0;
     int player_page_ = 0;
@@ -335,13 +452,13 @@ protected:
     std::vector<int> radio_visible_;
     uint64_t radio_visible_favorites_stamp_ = 0;
     uint32_t radio_visible_generation_ = 0;
-    bool radio_visible_favorites_only_ = false;
     bool radio_visible_valid_ = false;
     bool media_radio_mode_ = false;
     MediaBrowserMode media_browser_mode_ = MediaBrowserMode::Player;
     ActiveMediaSource active_media_source_ = ActiveMediaSource::None;
     char favorite_station_uuid_[65] = {};
     bool favorite_station_cached_ = false;
+    uint32_t favorite_station_revision_ = 0;  // the cache is valid for this revision of the favorites
     bool favorite_station_is_favorite_ = false;
     std::function<void(int)> create_page_;
     lv_timer_t* service_timer_ = nullptr;
@@ -350,13 +467,21 @@ protected:
     lv_obj_t* weather_date_label_ = nullptr;
     lv_obj_t* weather_temperature_label_ = nullptr;
     lv_obj_t* weather_description_label_ = nullptr;
-    lv_obj_t* weather_wind_label_ = nullptr;
     lv_obj_t* weather_icon_ = nullptr;
-    lv_obj_t* weather_forecast_icons_[2] = {};
-    lv_obj_t* weather_forecast_temp_labels_[2] = {};
-    lv_obj_t* weather_forecast_rain_labels_[2] = {};
-    lv_obj_t* weather_updated_label_ = nullptr;
-    lv_obj_t* weather_refresh_button_ = nullptr;
+    // Detailed weather page over the AI view; exists only while open.
+    lv_obj_t* weather_page_ = nullptr;
+    bool was_talking_ = false;  // the last tick of the service timer saw a conversation
+    void OpenWeatherPage();
+    void CloseWeatherPage();
+    void FillWeatherPage();
+    // Mini player under the weather card; mirrors the player page.
+    lv_obj_t* mini_status_label_ = nullptr;
+    lv_obj_t* mini_source_label_ = nullptr;
+    lv_obj_t* mini_title_label_ = nullptr;
+    lv_obj_t* mini_buttons_[3] = {};
+    void UpdateMiniPlayer();
+    // Opens the tab and the list of the source that plays or is paused.
+    void OpenActiveSourceList();
     uint32_t weather_generation_ = UINT32_MAX;
     int weather_date_day_key_ = -1;  // local day shown in weather_date_label_
     bool weather_time_valid_ = false;
@@ -399,7 +524,7 @@ protected:
     lv_obj_t* panel_sega_ = nullptr;
     lv_obj_t* player_track_label_ = nullptr;
     lv_obj_t* player_status_label_ = nullptr;
-    int current_tab_index_ = 0; // 0 = AI face, 1 = Player, 2 = Sega
+    int current_tab_index_ = 0; // 0 = AI face, 1 = music, 2 = radio, 3 = GEN, 4 = notes, 5 = text files
 
     void SetupQuickSettingsOverlay(lv_obj_t* parent);
     void SetupTabPanels(lv_obj_t* parent);
@@ -412,6 +537,7 @@ protected:
     void ApplyOtaPartitionSnapshot(const OtaPartitionSwitcher::Snapshot& snapshot, bool success);
     void StartOtaPartitionSwitch(int index);
     void ShowOtaPartitionDialog(int index, const OtaPartitionSwitcher::PartitionInfo& info);
+    void ShowPortalAddressDialog(const std::string& address);
     void CloseOtaPartitionDialog(bool reset_operation = true);
 #endif
 
@@ -446,6 +572,9 @@ protected:
 
 public:
     ~LcdDisplay();
+    // Clock for the screen bus: the board's own or half of it, as chosen in
+    // Settings > Screen. The FNK0104 boards call it before the panel IO is made.
+    static int SelectBusClock(int board_hz);
     virtual void SetEmotion(const char* emotion) override;
     virtual void PlayReaction(FaceReaction reaction,
                               FaceReactionSource source = FaceReactionSource::Unknown) override;

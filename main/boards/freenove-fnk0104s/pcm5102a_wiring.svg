@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" font-family="Segoe UI, Arial, sans-serif" font-size="15">
+  <rect width="900" height="560" fill="#ffffff"/>
+  <text x="450" y="34" text-anchor="middle" font-size="21" font-weight="600" fill="#1f2328">ES3C40P / ES3C28P  →  PCM5102A stereo DAC</text>
+
+  <!-- Board -->
+  <rect x="40" y="70" width="300" height="400" rx="12" fill="#eef3fb" stroke="#3b5b8c" stroke-width="2"/>
+  <text x="190" y="98" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">Freenove ES3C40P / ES3C28P</text>
+
+  <text x="60" y="138" font-size="13" fill="#57606a">UART connector</text>
+  <rect x="60" y="146" width="260" height="70" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="300" y="172" text-anchor="end">+5 (VBUS / battery)</text>
+  <text x="300" y="202" text-anchor="end">GND</text>
+
+  <text x="60" y="248" font-size="13" fill="#57606a">Extended IO connector</text>
+  <rect x="60" y="256" width="260" height="130" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="300" y="282" text-anchor="end">IO2   (BCLK)</text>
+  <text x="300" y="312" text-anchor="end">IO21  (WS / LRCK)</text>
+  <text x="300" y="342" text-anchor="end">IO14  (DATA)</text>
+  <text x="300" y="372" text-anchor="end" fill="#8c959f">IO3   (external mic, optional)</text>
+
+  <text x="60" y="418" font-size="13" fill="#57606a">I2C connector</text>
+  <rect x="60" y="426" width="260" height="34" rx="6" fill="#ffffff" stroke="#8c959f"/>
+  <text x="300" y="448" text-anchor="end" fill="#8c959f">3V3 (alternative supply)</text>
+
+  <!-- Module -->
+  <rect x="560" y="70" width="300" height="400" rx="12" fill="#f3ecfb" stroke="#6f42c1" stroke-width="2"/>
+  <text x="710" y="98" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">PCM5102A module</text>
+  <text x="580" y="172">VIN</text>
+  <text x="580" y="202">GND</text>
+  <text x="580" y="282">BCK</text>
+  <text x="580" y="312">LCK</text>
+  <text x="580" y="342">DIN</text>
+  <text x="580" y="372">SCK  → GND</text>
+  <text x="580" y="402" font-size="13" fill="#57606a">Back pads: 1L FLT, 2L DEMP,</text>
+  <text x="580" y="420" font-size="13" fill="#57606a">3H XSMT (unmute), 4L FMT (I2S)</text>
+  <text x="580" y="450" font-size="13" fill="#57606a">or wire: FLT, DEMP, FMT → GND; XSMT → 3V3</text>
+
+  <!-- Wires -->
+  <g stroke-width="3" fill="none">
+    <path d="M320 167 H560" stroke="#d1242f"/>
+    <path d="M320 197 H560" stroke="#1f2328"/>
+    <path d="M320 277 H560" stroke="#bf8700"/>
+    <path d="M320 307 H560" stroke="#1a7f37"/>
+    <path d="M320 337 H560" stroke="#0969da"/>
+    <path d="M320 443 H440 V182" stroke="#d1242f" stroke-dasharray="7 6" opacity="0.55"/>
+  </g>
+  <g font-size="12" fill="#57606a">
+    <text x="455" y="160" text-anchor="middle">5V (3.0–4.2 V on battery)</text>
+    <text x="452" y="430" text-anchor="start">or 3V3</text>
+  </g>
+
+  <!-- Output -->
+  <rect x="610" y="490" width="200" height="50" rx="8" fill="#fff8c5" stroke="#bf8700"/>
+  <text x="710" y="512" text-anchor="middle" font-size="14">3.5 mm jack: L / R line out</text>
+  <text x="710" y="530" text-anchor="middle" font-size="12" fill="#57606a">→ amplifier or powered speakers</text>
+  <path d="M710 470 V490" stroke="#bf8700" stroke-width="3"/>
+
+  <text x="40" y="510" font-size="13" fill="#57606a">Settings › Sound: Amplifier = External, External output = Stereo, restart.</text>
+  <text x="40" y="530" font-size="13" fill="#57606a">Check connector pin order on the board silkscreen; colours are only for reading.</text>
+</svg>

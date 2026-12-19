@@ -171,7 +171,7 @@ private:
 
     void PlayerLoop();
     static void TaskFunction(void* param);
-    void ScanDirectory(const char* directory, PlaylistSource source, bool include_wav);
+    void ScanDirectory(const char* directory, PlaylistSource source, bool include_lossless);
     void ActivatePlaylistLocked(const TrackList& tracks, PlaylistSource source);
 
     TrackList playlist_;

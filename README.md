@@ -15,12 +15,13 @@ repository if you want to read the code, change it or build the firmware yoursel
 ## What is in it
 
 - Voice assistant (wake word, speech to the XiaoZhi server of your choice, MCP tools for the device).
-- Russian and English interface (chosen at build time; the board can switch by itself over the air).
+- Russian, English and Ukrainian interface (chosen at build time; the board can switch by itself over the air).
 - Colour themes, a touch interface with Home, Radio, Music, Weather and Settings pages.
-- Internet radio, music from the SD card, and [Audius](https://audius.co/) streaming (free tracks of independent artists; streaming only, nothing is stored).
+- Internet radio, music from the SD card (MP3, FLAC and more), [Audius](https://audius.co/) and [Bandcamp](https://bandcamp.com/) streaming (free tracks of independent artists; streaming only, nothing is stored).
+- Text files from the SD card read aloud with a bookmark, notes, reminders and timers.
 - Weather ([Open-Meteo](https://open-meteo.com/) / [MET Norway](https://api.met.no/)), Home Assistant control.
-- Neon-eyes and anime avatars, spectrum analyser, screensaver.
-- Built-in or external I2S amplifier (MAX98357A) and built-in or external I2S microphone (INMP441), chosen in Settings > Sound.
+- Neon-eyes and anime avatars, spectrum analyser, screensavers (including a flip clock).
+- Built-in or external I2S output (MAX98357A amplifier, mono or stereo, or a PCM5102A DAC) and built-in or external I2S microphone (INMP441), chosen in Settings > Sound.
 - Optional: songs generated on your PC through the [Music Bridge](tools/music_bridge/README.md) (a separate Windows program, GPL-3.0-or-later).
 - Updates over Wi-Fi from the project page (`main/custom_ota_policy.cc`).
 
@@ -32,6 +33,7 @@ Xtensa GCC 15.2.0 toolchain that the published images are built with) and PowerS
 ```powershell
 .\build_fnk.ps1                                          # ES3C40P, Russian
 .\build_fnk.ps1 -Board freenove-fnk0104b -Language en    # ES3C28P, English
+.\build_fnk.ps1 -Language uk                             # ES3C40P, Ukrainian
 ```
 
 The image is `build\xiaozhi.bin`. See [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) for what the
@@ -74,9 +76,9 @@ The project is not affiliated with Freenove, Espressif or the XiaoZhi project; t
 **https://zergint.github.io/flasher/**. Репозиторий нужен, если хочется читать код, менять его и собирать
 прошивку самому: `.\build_fnk.ps1` (ES3C40P) или `.\build_fnk.ps1 -Board freenove-fnk0104b` (ES3C28P);
 подробности в [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md). Тексты интерфейса лежат в
-`main/assets/locales/ru-RU/language.json` и `en-US/language.json`.
+`main/assets/locales/ru-RU/language.json`, `en-US/language.json` и `uk-UA/language.json`.
 
-Здесь оставлены только две платы. Музыка из интернета — радио, карта памяти и Audius (только потоковое
+Здесь оставлены только две платы. Музыка — радио, карта памяти, Audius и Bandcamp (только потоковое
 воспроизведение). Лицензии смешанные, см. [LICENSING.md](LICENSING.md): код исходного проекта — MIT; файлы,
 написанные для этого проекта, — PolyForm Noncommercial (**только некоммерческое использование**, для коммерческого
 нужна отдельная лицензия); картинки аниме-аватара — CC BY-NC 4.0; Music Bridge для ПК — GPL-3.0-or-later;

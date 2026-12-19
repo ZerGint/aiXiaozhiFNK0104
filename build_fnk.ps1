@@ -13,13 +13,14 @@
 .EXAMPLE
     .\build_fnk.ps1                                  # ES3C40P (4.0"), Russian interface
     .\build_fnk.ps1 -Board freenove-fnk0104b -Language en   # ES3C28P (2.8"), English interface
+    .\build_fnk.ps1 -Language uk                            # ES3C40P (4.0"), Ukrainian interface
 #>
 param(
     # freenove-fnk0104s = ES3C40P (4.0" display), freenove-fnk0104b = ES3C28P (2.8" display)
     [ValidateSet('freenove-fnk0104s', 'freenove-fnk0104b')]
     [string]$Board = 'freenove-fnk0104s',
     # Interface language of the image.
-    [ValidateSet('ru', 'en')]
+    [ValidateSet('ru', 'en', 'uk')]
     [string]$Language = 'ru',
     # Where the tools are. The defaults are the PlatformIO folders of your user profile.
     [string]$PlatformIoHome = (Join-Path $env:USERPROFILE '.platformio'),
@@ -57,7 +58,7 @@ $env:PATH = "$gccDir;$cmakeDir;$ninjaDir;$(Split-Path $PythonExe -Parent);$env:P
 
 # the build name of main/boards/<board>/config.json and the interface locale
 $name = @{ 'freenove-fnk0104s' = 'es3c40p'; 'freenove-fnk0104b' = 'es3c28p' }[$Board]
-$locale = @{ 'ru' = 'ru-RU'; 'en' = 'en-US' }[$Language]
+$locale = @{ 'ru' = 'ru-RU'; 'en' = 'en-US'; 'uk' = 'uk-UA' }[$Language]
 
 # the build may rewrite dependencies.lock; keep the file as it was
 $lock = Join-Path $project 'dependencies.lock'

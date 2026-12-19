@@ -36,6 +36,9 @@ struct StableUpdateMetadata {
     char board[32] = {};
     char chip[16] = {};
     char language[8] = {};  // manifest variant key, e.g. "RU"
+    // What is new, from the optional "notes" of the variant (plain text, lines
+    // split by '\n'); empty when the manifest has none. Cut at a whole character.
+    char notes[1024] = {};
 };
 
 bool IsStrictStableVersion(const char* version);
@@ -57,6 +60,10 @@ CheckResult CheckForStableUpdate();
 CheckResult CheckLanguageBuild(const char* language);
 bool IsUpdateAvailable();
 const StableUpdateMetadata& GetStableUpdateMetadata();
+// What is new since the installed version, section by section, after a check
+// that found an update; the notes of the offered version when the history of
+// changes could not be loaded.
+std::string GetUpdateChanges();
 bool RequestFirmwareInstall();
 void ReportStagedUpdate();
 // Removes staged firmware and metadata only after the new app has been

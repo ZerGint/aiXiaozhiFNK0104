@@ -85,6 +85,29 @@ void SpectrumAnalyzer::Feed(const int16_t* samples, size_t count, uint32_t sampl
     lock_.clear(std::memory_order_release);
 }
 
+void SpectrumAnalyzer::FeedStereo(const int16_t* frames, size_t frame_count, uint32_t sample_rate) {
+    if (!enabled_.load(std::memory_order_acquire) || frames == nullptr || frame_count == 0 || pcm_ == nullptr) return;
+    if (lock_.test_and_set(std::memory_order_acquire)) return;  // never wait in the audio path
+    sample_rate_.store(sample_rate, std::memory_order_relaxed);
+    // Only the newest kWindow frames matter; mix them straight into pcm_.
+    size_t count = frame_count;
+    if (count >= kWindow) {
+        frames += (count - kWindow) * 2;
+        count = kWindow;
+        buffered_ = 0;
+    } else if (buffered_ + count > kWindow) {
+        const size_t drop = buffered_ + count - kWindow;
+        std::memmove(pcm_, pcm_ + drop, (buffered_ - drop) * sizeof(int16_t));
+        buffered_ -= drop;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        pcm_[buffered_ + i] = static_cast<int16_t>((static_cast<int32_t>(frames[i * 2]) + frames[i * 2 + 1]) / 2);
+    }
+    buffered_ += count;
+    if (buffered_ == kWindow) generation_.fetch_add(1, std::memory_order_release);
+    lock_.clear(std::memory_order_release);
+}
+
 bool SpectrumAnalyzer::ReadBands(std::array<float, kBands>& bands) {
     if (lock_.test_and_set(std::memory_order_acquire)) return false;
     bands = output_;

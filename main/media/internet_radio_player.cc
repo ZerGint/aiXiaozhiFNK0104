@@ -8,7 +8,9 @@
 #include "audio_service.h"
 #include "audio_manager.h"
 #include "audius_music.h"
+#include "bandcamp_music.h"
 #include "board.h"
+#include "hls_source.h"
 #include "media_audio_output.h"
 #include "media_player.h"
 #include "radio_memory_diag.h"
@@ -27,6 +29,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -364,7 +367,7 @@ void InternetRadioPlayer::TaskFunction(void* arg) {
         std::move(attempt->on_startup_failed)();
 #if CONFIG_FNK_AUDIUS_MUSIC
     // A track of the Audius queue that ended (or failed) by itself: the next one follows.
-    bool queue_goes_on = false;
+    AudiusMusic* queue = nullptr;  // the list (Audius or Bandcamp) whose track it was
     uint64_t since = 0;
 #endif
     {
@@ -374,7 +377,7 @@ void InternetRadioPlayer::TaskFunction(void* arg) {
             since = MediaPlayer::GetInstance().SourceSequence();  // before looking at the stop request
             if (current_attempt && !player->stop_requested_) {
                 std::lock_guard<std::mutex> lock(player->mutex_);
-                queue_goes_on = AudiusMusic::IsAudiusTrack(player->current_station_);
+                queue = AudiusMusic::ForTrack(player->current_station_);
             }
 #endif
             player->playing_ = false;
@@ -393,9 +396,9 @@ void InternetRadioPlayer::TaskFunction(void* arg) {
         }
     }
 #if CONFIG_FNK_AUDIUS_MUSIC
-    if (queue_goes_on) {
-        Application::GetInstance().Schedule([played = attempt->track_ended, since]() {
-            AudiusMusic::GetInstance().OnTrackEnded(played, since);
+    if (queue != nullptr) {
+        Application::GetInstance().Schedule([queue, played = attempt->track_ended, since]() {
+            queue->OnTrackEnded(played, since);
         });
     }
 #endif
@@ -449,7 +452,8 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
         std::lock_guard<std::mutex> lock(mutex_);
         finite = current_station_.online_track;
 #if CONFIG_FNK_AUDIUS_MUSIC
-        check_host_name = AudiusMusic::IsAudiusTrack(current_station_);
+        check_host_name = AudiusMusic::IsAudiusTrack(current_station_) ||
+                          BandcampMusic::IsBandcampTrack(current_station_);
 #endif
     }
     bool track_ended = false;
@@ -484,8 +488,36 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
         const int kMaxRedirects = 5;
         bool connect_success = false;
         esp_http_client_handle_t client = nullptr;
+        bool no_stream = false;
+#if CONFIG_FNK_AUDIUS_MUSIC
+        // A Bandcamp track is the address of its page: the stream address is read from it now, for every connection
+        // (the signed address expires, a pause may outlast it).
+        if (finite && BandcampMusic::IsTrackPage(current_url)) {
+            std::string stream_url;
+            if (BandcampMusic::ResolveStream(current_url, &stream_url)) {
+                current_url = stream_url;
+            } else {
+                no_stream = true;  // counted as a failed connection below
+                ESP_LOGW(TAG, "[RADIO_HTTP_ERROR] no Bandcamp stream on %.96s", current_url.c_str());
+            }
+        }
+#endif
+        // A live .m3u8 station: HlsSource joins its transport stream segments into one byte stream for the TS decoder.
+        const bool hls_mode = !finite && HlsSource::IsHlsUrl(current_url);
+        std::unique_ptr<HlsSource> hls;
+        // Fetching the next segment takes 1-2 s: an HLS station buffers up to 5 s (the start stays at the usual prebuffer).
+        Application::GetInstance().GetAudioService().SetRadioBufferCapacityMs(hls_mode ? 5000 : 0);
+        if (hls_mode) {
+            hls = std::make_unique<HlsSource>([this]() { return stop_requested_.load(); });
+            std::string hls_error;
+            connect_success = hls->Open(current_url, hls_error);
+            status = connect_success ? 200 : 0;
+            if (!connect_success) {
+                ESP_LOGW(TAG, "[RADIO_HTTP_ERROR] HLS open failed: %s url=%.96s", hls_error.c_str(), current_url.c_str());
+            }
+        }
 
-        while (redirect_count <= kMaxRedirects && !stop_requested_) {
+        while (!hls_mode && !no_stream && redirect_count <= kMaxRedirects && !stop_requested_) {
             std::string redirect_location;
             esp_http_client_config_t config = {};
             config.url = current_url.c_str();
@@ -569,7 +601,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
             break;
         }
 
-        if (!client || !connect_success || status < 200 || status >= 400) {
+        if ((!client && !hls_mode) || !connect_success || status < 200 || status >= 400) {
             if (client && status > 0) {
                 // e.g. 503 from a stream server behind a redirect: otherwise the
                 // track just ends without a trace in the log.
@@ -627,12 +659,12 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
             break;
         }
         // Expected end of a finite file (0 when the length is unknown).
-        const int64_t content_length = esp_http_client_get_content_length(client);
+        const int64_t content_length = hls_mode ? 0 : esp_http_client_get_content_length(client);
         const uint64_t file_end =
             finite && content_length > 0 ? range_start + static_cast<uint64_t>(content_length) : 0;
 
         char* content_type = nullptr;
-        esp_http_client_get_header(client, "Content-Type", &content_type);
+        if (!hls_mode) esp_http_client_get_header(client, "Content-Type", &content_type);
         ESP_LOGI(TAG, "Stream connected: status=%d content_type=%s", status,
                  content_type != nullptr ? content_type : "unknown");
         LogWifiPsStatus("connected");
@@ -668,16 +700,19 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
             }
         }
 
+        const char* const decoder_name = hls_mode ? "TS" : (is_aac ? "AAC" : "MP3");
         ESP_LOGI(TAG,
                  "Radio codec selection:\nstation_codec=%s\ncontent_type=%s\nselected_decoder=%s",
                  st_codec.empty() ? "unknown" : st_codec.c_str(),
-                 content_type != nullptr ? content_type : "unknown", is_aac ? "AAC" : "MP3");
+                 content_type != nullptr ? content_type : "unknown", decoder_name);
 
         esp_aac_dec_cfg_t aac_cfg = ESP_AAC_DEC_CONFIG_DEFAULT();
         aac_cfg.aac_plus_enable = true;
 
         esp_audio_simple_dec_cfg_t dec_cfg = {};
-        if (is_aac) {
+        if (hls_mode) {
+            dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_TS;   // AAC or MP3 inside MPEG transport stream segments
+        } else if (is_aac) {
             dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
             dec_cfg.dec_cfg = &aac_cfg;
             dec_cfg.cfg_size = sizeof(aac_cfg);
@@ -688,10 +723,12 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
         esp_audio_simple_dec_handle_t decoder = nullptr;
         const esp_err_t decoder_error = esp_audio_simple_dec_open(&dec_cfg, &decoder);
         if (decoder_error != ESP_AUDIO_ERR_OK) {
-            ESP_LOGE(TAG, "%s decoder open failed: %d", is_aac ? "AAC" : "MP3",
+            ESP_LOGE(TAG, "%s decoder open failed: %d", decoder_name,
                      static_cast<int>(decoder_error));
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
+            if (client) {
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+            }
             if (!initial_ready_) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -727,6 +764,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
         LogRadioMemory(TAG, "RADIO_AFTER_BUFFERS");
         size_t pending_len = 0;
         bool first_read_logged = false;
+        int hls_decode_log = hls_mode ? 40 : 0;   // the first decoder calls of an HLS station are logged
         bool first_frame_logged = false;
         bool reconnect_success_logged = false;
         bool invalid_info_logged = false;
@@ -752,7 +790,8 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                     (unsigned long)decoder_error_count_.load(), paused_ ? "PAUSED" : "PLAYING");
             }
             int64_t t_read_start = esp_timer_get_time();
-            int read = esp_http_client_read(client, reinterpret_cast<char*>(in.data()), in.size());
+            int read = hls_mode ? hls->Read(in.data(), in.size())
+                                : esp_http_client_read(client, reinterpret_cast<char*>(in.data()), in.size());
             int64_t t_read_dur_ms = (esp_timer_get_time() - t_read_start) / 1000;
             if (t_read_dur_ms > 250) {
                 ESP_LOGW(TAG, "[RADIO_HTTP_GAP] read_time=%lld ms bytes=%d", t_read_dur_ms, read);
@@ -770,7 +809,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                     // read < 0 is a socket error; read == 0 with a finished
                     // body means the server closed the stream. Otherwise wait,
                     // but never longer than the startup timeout.
-                    const bool closed = read < 0 || esp_http_client_is_complete_data_received(client);
+                    const bool closed = read < 0 || (!hls_mode && esp_http_client_is_complete_data_received(client));
                     const bool timed_out =
                         esp_timer_get_time() / 1000 - stream_open_ms > kStartupDataTimeoutMs;
                     if (closed || timed_out) {
@@ -807,7 +846,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                 first_read_logged = true;
             }
             if (pending_len + static_cast<size_t>(read) > pending.size()) {
-                ESP_LOGW(TAG, "%s decoder made no progress; reconnecting", is_aac ? "AAC" : "MP3");
+                ESP_LOGW(TAG, "%s decoder made no progress; reconnecting", decoder_name);
                 reconnect_count_++;
                 break;
             }
@@ -817,12 +856,19 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
             esp_audio_simple_dec_raw_t raw = {};
             raw.buffer = pending.data();
             raw.len = pending_len;
+            int idle_decode_calls = 0;
             while (raw.len > 0 && !stop_requested_ && !reconnect_requested_) {
                 esp_audio_simple_dec_out_t frame = {};
                 frame.buffer = out.data();
                 frame.len = out.size();
                 int64_t t_dec_start = esp_timer_get_time();
                 esp_err_t result = esp_audio_simple_dec_process(decoder, &raw, &frame);
+                if (hls_decode_log > 0) {
+                    --hls_decode_log;
+                    ESP_LOGI(TAG, "[HLS_DEC] result=%d input=%u consumed=%u decoded=%u", static_cast<int>(result),
+                             static_cast<unsigned>(raw.len), static_cast<unsigned>(raw.consumed),
+                             static_cast<unsigned>(frame.decoded_size));
+                }
                 int64_t t_dec_dur_ms = (esp_timer_get_time() - t_dec_start) / 1000;
                 if (t_dec_dur_ms > 30) {
                     ESP_LOGW(TAG, "[RADIO_DEC_GAP] decode_time=%lld ms decoded_bytes=%d",
@@ -833,7 +879,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                         frame.needed_size > out.size() ? frame.needed_size : out.size() * 2;
                     if (new_size <= out.size() || new_size > kMaxDecodedFrameBytes) {
                         ESP_LOGE(TAG, "%s decoder requested invalid output size=%u current=%u",
-                                 is_aac ? "AAC" : "MP3", static_cast<unsigned>(new_size),
+                                 decoder_name, static_cast<unsigned>(new_size),
                                  static_cast<unsigned>(out.size()));
                         reconnect_count_++;
                         break;
@@ -843,7 +889,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                 }
                 if (raw.consumed > raw.len) {
                     ESP_LOGE(TAG, "%s decoder returned invalid consumed=%u input=%u",
-                             is_aac ? "AAC" : "MP3", static_cast<unsigned>(raw.consumed),
+                             decoder_name, static_cast<unsigned>(raw.consumed),
                              static_cast<unsigned>(raw.len));
                     reconnect_count_++;
                     break;
@@ -851,7 +897,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                 if (result != ESP_AUDIO_ERR_OK) {
                     decoder_error_count_++;
                     ESP_LOGW(TAG, "%s decode failed: ret=%d consumed=%u input=%u",
-                             is_aac ? "AAC" : "MP3", static_cast<int>(result),
+                             decoder_name, static_cast<int>(result),
                              static_cast<unsigned>(raw.consumed), static_cast<unsigned>(raw.len));
                     break;
                 }
@@ -865,7 +911,7 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                             ESP_LOGI(
                                 TAG,
                                 "First %s frame decoded: rate=%lu channels=%lu bits=%lu bytes=%d",
-                                is_aac ? "AAC" : "MP3",
+                                decoder_name,
                                 static_cast<unsigned long>(info.sample_rate),
                                 static_cast<unsigned long>(info.channel),
                                 static_cast<unsigned long>(info.bits_per_sample),
@@ -906,11 +952,19 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
                     }
                 } else if (frame.decoded_size > 0 && !invalid_info_logged) {
                     ESP_LOGW(TAG, "%s decoder returned odd PCM byte count=%d",
-                             is_aac ? "AAC" : "MP3", static_cast<int>(frame.decoded_size));
+                             decoder_name, static_cast<int>(frame.decoded_size));
                     invalid_info_logged = true;
                 }
-                if (raw.consumed == 0)
-                    break;
+                if (!hls_mode) {
+                    if (raw.consumed == 0)
+                        break;
+                } else if (raw.consumed == 0 && frame.decoded_size == 0) {
+                    // The TS decoder (as in the Espressif example) moves its inner state in some calls that
+                    // take nothing and give nothing: call again with the same input, but not for ever.
+                    if (++idle_decode_calls >= 16) break;
+                } else {
+                    idle_decode_calls = 0;
+                }
                 consumed_total += raw.consumed;
                 raw.buffer += raw.consumed;
                 raw.len -= raw.consumed;
@@ -923,8 +977,11 @@ void InternetRadioPlayer::StreamLoop(AttemptContext* attempt) {
             }
         }
         esp_audio_simple_dec_close(decoder);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        if (client) {
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+        }
+        hls.reset();
         if (!attempt->startup_ready_notified && !stop_requested_) {
             Application::GetInstance().GetAudioService().DiscardRadioPrebuffer();
         }

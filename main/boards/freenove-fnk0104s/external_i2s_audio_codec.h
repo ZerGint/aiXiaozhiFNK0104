@@ -13,6 +13,14 @@
 bool FnkExternalAmpSelected();
 void FnkSelectExternalAmp(bool external);  // stores the choice (main task / LVGL task)
 
+// What sits on the external output, chosen in Settings > Sound (NVS
+// audio/external_dac, default: a MAX98357A mono amplifier). A PCM5102A
+// stereo DAC gets music and radio in stereo with 32-bit slots; the AI voice
+// and system sounds stay mono on both channels. Read once at start; a change
+// needs a restart. Only used when the external output is selected.
+bool FnkExternalDacSelected();
+void FnkSelectExternalDac(bool stereo_dac);
+
 // The microphone, chosen in Settings > Sound (NVS audio/external_mic, default:
 // the built-in one). Read once at start; a change needs a restart. The
 // external one is an I2S MEMS microphone (INMP441-compatible, L/R to GND) on
@@ -36,13 +44,15 @@ void FnkApplyMicGain(Es8311AudioCodec* codec);
 class FnkExternalI2sAudioCodec : public Es8311AudioCodec {
 public:
     FnkExternalI2sAudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, bool external_amp = true,
-                             bool external_mic = false);
+                             bool external_mic = false, bool stereo_dac = false);
     ~FnkExternalI2sAudioCodec() override;
 
     void SetOutputVolume(int volume) override;
     void EnableOutput(bool enable) override;
     void SetOutputSource(AudioOutputSource source, bool stream_start = false) override;
     void SetExternalMicGainDb(int db);
+    bool stereo_media_output() const override { return stereo_dac_; }
+    void OutputStereoData(const int16_t* data, size_t frames) override;
 
 private:
     static constexpr size_t kConversionFrames = 120;
@@ -50,6 +60,10 @@ private:
     static constexpr size_t kMicChunk = 120;
     const bool external_amp_;
     const bool external_mic_;
+    const bool stereo_dac_;
+    // 32-bit slots: the microphone needs 64 clocks a frame, the DAC gets the
+    // gain without losing the low bits.
+    const bool wide_slots_;
     i2s_chan_handle_t external_tx_handle_ = nullptr;
     i2s_chan_handle_t external_rx_handle_ = nullptr;
     static constexpr int32_t kGainScale = 32768;
@@ -77,6 +91,21 @@ private:
     void RetargetFade(int32_t gain);
     void StartFade(int32_t gain, uint32_t samples);
     int32_t NextGain();
+    // Dropouts: the DMA queue ran empty between two writes of one sound.
+    static bool OnDmaEmpty(i2s_chan_handle_t handle, i2s_event_data_t* event, void* context);
+    void CheckDropout();
+    void MarkWriteEnd();
+    std::atomic<uint32_t> dma_empty_{0};
+    uint32_t dma_empty_seen_ = 0;
+    bool continuous_ = false;
+    uint32_t dropouts_ = 0;
+    uint32_t dropouts_logged_ = 0;
+    int64_t last_write_end_us_ = 0;
+    int64_t dropout_worst_us_ = 0;
+    int64_t dropout_log_us_ = 0;
+    // Writes frames of `channels` (1: mono to both sides, 2: L/R) to the
+    // 32-bit port. Caller holds data_if_mutex_.
+    int WriteWide(const int16_t* data, int frames, int channels);
 
 #if CONFIG_FNK_EXTERNAL_I2S_DIAGNOSTICS
     struct PcmDiagnostics {

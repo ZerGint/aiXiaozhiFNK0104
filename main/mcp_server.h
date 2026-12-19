@@ -386,6 +386,10 @@ public:
         int slot_ = -1;
     };
 
+    // Runs a job on the worker of the background tools (it may use the SD
+    // card). False when its queue is full.
+    bool PostBackgroundJob(std::function<void()> job);
+
 private:
     McpServer();
     ~McpServer();
@@ -397,7 +401,6 @@ private:
 
     void GetToolsList(int id, const std::string& cursor, bool list_user_only_tools);
     void DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments);
-    bool PostBackgroundJob(std::function<void()> job);
     static void BackgroundWorkerTask(void* arg);
 
     std::vector<McpTool*> tools_;

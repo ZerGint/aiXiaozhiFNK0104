@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 ZerGint. Noncommercial use only: see LICENSING.md.
 #include "track_title.h"
 
+#include "flac_file.h"
+
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +12,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+
+#include <strings.h>
 
 namespace {
 
@@ -203,6 +207,17 @@ bool ReadId3v1(const std::string& path, std::string& artist, std::string& title)
     return !title.empty();
 }
 
+bool ReadFlac(const std::string& path, std::string& artist, std::string& title) {
+    if (path.size() < 5 || strcasecmp(path.c_str() + path.size() - 5, ".flac") != 0) return false;
+    FILE* file = fopen(path.c_str(), "rb");
+    if (file == nullptr) return false;
+    const bool ok = flac::ReadTags(file, artist, title);
+    fclose(file);
+    artist = Trim(artist);
+    title = Trim(title);
+    return ok && !title.empty();
+}
+
 // "001_Artist - Title [1a2b3c4d].mp3" -> "Artist - Title".
 std::string CleanFileName(const std::string& path) {
     std::string name = path;
@@ -240,7 +255,7 @@ void TrackDisplayParts(const std::string& path, std::string& artist, std::string
     }
     artist.clear();
     title.clear();
-    if (!ReadId3(path, artist, title) && !ReadId3v1(path, artist, title)) {
+    if (!ReadFlac(path, artist, title) && !ReadId3(path, artist, title) && !ReadId3v1(path, artist, title)) {
         // "Artist - Title" file names: split at the first separator.
         artist.clear();
         title = CleanFileName(path);

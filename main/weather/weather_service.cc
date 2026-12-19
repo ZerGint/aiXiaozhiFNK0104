@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Copyright (c) 2025-2026 ZerGint. Noncommercial use only: see LICENSING.md.
 #include "weather_service.h"
+#include "sun.h"
 #include "time_offset.h"
 
 #include "application.h"
@@ -43,7 +44,7 @@ constexpr time_t kMinimumValidTime = 1704067200;
 constexpr char kCachePath[] = "/sdcard/weather_cache.dat";
 constexpr char kCacheTmpPath[] = "/sdcard/weather_cache.tmp";
 constexpr uint32_t kCacheMagic = 0x31544857;  // WTH1
-constexpr uint16_t kCacheVersion = 2;
+constexpr uint16_t kCacheVersion = 4;
 constexpr char kSettingsNamespace[] = "weather";
 constexpr size_t kMaxSearchResults = 5;
 constexpr uint32_t kCandidateGenerationLimit = 1000000;
@@ -91,6 +92,11 @@ struct __attribute__((packed)) WeatherCacheRecord {
     uint8_t reserved[3];
     float precipitation_mm;
     WeatherCacheDay days[3];
+    // The place the data belong to: a cache of another city is not shown.
+    double latitude;
+    double longitude;
+    int8_t provider;
+    uint8_t details[sizeof(WeatherDetails)];
     uint32_t checksum;
 };
 
@@ -138,6 +144,25 @@ bool JsonArrayNumber(cJSON* parent, const char* key, size_t index, double& value
     return true;
 }
 
+// "2026-12-11T08:42" (location local time) -> minutes after midnight, or -1.
+int16_t LocalMinute(const char* text) {
+    const char* t = strchr(text, 'T');
+    if (t == nullptr || !isdigit((unsigned char)t[1]) || !isdigit((unsigned char)t[2]) || t[3] != ':' ||
+        !isdigit((unsigned char)t[4]) || !isdigit((unsigned char)t[5])) {
+        return -1;
+    }
+    const int hour = (t[1] - '0') * 10 + (t[2] - '0');
+    const int minute = (t[4] - '0') * 10 + (t[5] - '0');
+    if (hour > 23 || minute > 59) return -1;
+    return static_cast<int16_t>(hour * 60 + minute);
+}
+
+int16_t JsonArrayLocalMinute(cJSON* parent, const char* key, size_t index) {
+    auto array = cJSON_GetObjectItemCaseSensitive(parent, key);
+    auto item = cJSON_IsArray(array) ? cJSON_GetArrayItem(array, static_cast<int>(index)) : nullptr;
+    return cJSON_IsString(item) && item->valuestring ? LocalMinute(item->valuestring) : -1;
+}
+
 uint16_t MapOpenMeteoCode(uint16_t code) {
     switch (code) {
         case 0: return 1000;
@@ -170,7 +195,10 @@ uint16_t MapOpenMeteoCode(uint16_t code) {
     }
 }
 
-bool ParseOpenMeteoResponse(cJSON* root, uint8_t forecast_days, WeatherData& parsed) {
+constexpr uint8_t kUnknownProbability = 255;  // the source gave no probability
+
+bool ParseOpenMeteoResponse(cJSON* root, uint8_t forecast_days, WeatherData& parsed,
+                            WeatherDetails* details) {
     auto current = cJSON_GetObjectItemCaseSensitive(root, "current");
     auto daily = cJSON_GetObjectItemCaseSensitive(root, "daily");
     if (!cJSON_IsObject(current) || !cJSON_IsObject(daily)) return false;
@@ -213,25 +241,146 @@ bool ParseOpenMeteoResponse(cJSON* root, uint8_t forecast_days, WeatherData& par
         return false;
     }
 
-    const uint8_t days = std::min<uint8_t>(forecast_days, 3);
+    // The widget needs the first 3 days; the detailed page takes up to 7.
+    const uint8_t days = std::min<uint8_t>(forecast_days, details ? WeatherDetails::kMaxDays : 3);
     for (size_t i = 0; i < days; ++i) {
         double min = 0, max = 0, daily_code = 0, rain = 0;
+        WeatherDay day{};
         if (!JsonArrayNumber(daily, "temperature_2m_min", i, min) ||
             !JsonArrayNumber(daily, "temperature_2m_max", i, max) ||
             !JsonArrayNumber(daily, "weather_code", i, daily_code) ||
             !JsonArrayNumber(daily, "precipitation_probability_max", i, rain) ||
             daily_code < 0 || daily_code > UINT16_MAX || rain < 0 || rain > 100) {
-            return false;
+            if (i < 3) return false;
+            break;  // a short tail only shortens the detailed page
         }
-        parsed.days[i].temp_min = static_cast<float>(min);
-        parsed.days[i].temp_max = static_cast<float>(max);
-        parsed.days[i].weather_code = MapOpenMeteoCode(static_cast<uint16_t>(daily_code));
-        parsed.days[i].precipitation_probability = static_cast<uint8_t>(rain);
+        day.temp_min = static_cast<float>(min);
+        day.temp_max = static_cast<float>(max);
+        day.weather_code = MapOpenMeteoCode(static_cast<uint16_t>(daily_code));
+        day.precipitation_probability = static_cast<uint8_t>(rain);
         if (JsonArrayNumber(daily, "precipitation_sum", i, value) && value >= 0) {
-            parsed.days[i].precipitation_mm = static_cast<float>(value);
-            parsed.days[i].has_precipitation = true;
+            day.precipitation_mm = static_cast<float>(value);
+            day.has_precipitation = true;
+        }
+        if (i < 3) parsed.days[i] = day;
+        if (details) {
+            details->days[i] = day;
+            details->day_count = static_cast<uint8_t>(i + 1);
         }
     }
+    if (details) {
+        if (JsonOptionalNumber(current, "pressure_msl", value) && value > 800 && value < 1200) {
+            details->pressure_hpa = static_cast<float>(value);
+            details->has_pressure = true;
+        }
+        if (JsonOptionalNumber(current, "wind_gusts_10m", value) && value >= 0) {
+            details->wind_gusts = static_cast<float>(value);
+            details->has_gusts = true;
+        }
+        if (JsonOptionalNumber(current, "cloud_cover", value) && value >= 0 && value <= 100) {
+            details->cloud_cover = static_cast<uint8_t>(value);
+            details->has_cloud_cover = true;
+        }
+        if (JsonArrayNumber(daily, "uv_index_max", 0, value) && value >= 0) {
+            details->uv_index_max = static_cast<float>(value);
+            details->has_uv = true;
+        }
+        details->sunrise_minute = JsonArrayLocalMinute(daily, "sunrise", 0);
+        details->sunset_minute = JsonArrayLocalMinute(daily, "sunset", 0);
+        details->valid = true;
+    }
+    return true;
+}
+
+// Yandex Weather (GraphQL, https://yandex.ru/dev/weather/doc/ru/concepts/spectaql),
+// the free "smart home" tariff: 30 requests a day, today and tomorrow only, no
+// humidity, pressure or cloud cover. The fields are a subset of the query in
+// Yandex's own Home Assistant integration (github.com/yandex/pogoda-home-assistant),
+// which is made for this tariff. Wind is in m/s by default.
+constexpr char kYandexUrl[] = "https://api.weather.yandex.ru/graphql/query";
+constexpr char kYandexQuery[] =
+    "{weatherByPoint(request:{lat:%.4f,lon:%.4f}){"
+    "now{temperature feelsLike condition daytime windSpeed windGust windAngle uv} "
+    "forecast{days{sunriseTime sunsetTime summary{"
+    "day{minTemperature maxTemperature condition precProbability} "
+    "night{minTemperature maxTemperature condition precProbability}}}}}}";
+
+const char* JsonString(cJSON* parent, const char* key) {
+    auto item = cJSON_GetObjectItemCaseSensitive(parent, key);
+    return cJSON_IsString(item) && item->valuestring ? item->valuestring : "";
+}
+
+uint16_t MapYandexCondition(const char* condition) {
+    static constexpr struct { const char* name; uint16_t code; } kCodes[] = {
+        {"CLEAR", 1000}, {"PARTLY_CLOUDY", 1003}, {"CLOUDY", 1006}, {"OVERCAST", 1009},
+        {"LIGHT_RAIN", 1150}, {"RAIN", 1183}, {"HEAVY_RAIN", 1195}, {"SHOWERS", 1195},
+        {"SLEET", 1069}, {"LIGHT_SNOW", 1066}, {"SNOW", 1066}, {"SNOWFALL", 1066}, {"HAIL", 1237},
+        {"THUNDERSTORM", 1087}, {"THUNDERSTORM_WITH_RAIN", 1087}, {"THUNDERSTORM_WITH_HAIL", 1087}};
+    for (const auto& entry : kCodes) {
+        if (strcmp(condition, entry.name) == 0) return entry.code;
+    }
+    return 1009;
+}
+
+bool ParseYandexResponse(cJSON* root, WeatherData& parsed, WeatherDetails& details) {
+    auto point = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "data"), "weatherByPoint");
+    auto now = cJSON_GetObjectItemCaseSensitive(point, "now");
+    auto days = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(point, "forecast"), "days");
+    double value = 0;
+    if (!JsonNumber(now, "temperature", value)) return false;
+
+    parsed.current = WeatherCurrent{};
+    auto& current = parsed.current;
+    current.temperature = static_cast<float>(value);
+    current.weather_code = MapYandexCondition(JsonString(now, "condition"));
+    current.is_day = strcmp(JsonString(now, "daytime"), "NIGHT") != 0;
+    if (JsonNumber(now, "feelsLike", value)) {
+        current.apparent_temperature = static_cast<float>(value);
+        current.has_apparent_temperature = true;
+    }
+    if (JsonNumber(now, "windSpeed", value) && value >= 0) current.wind_speed = static_cast<float>(value);
+    if (JsonNumber(now, "windAngle", value) && value >= 0 && value <= 360)
+        current.wind_direction = static_cast<uint16_t>(value);
+    if (JsonNumber(now, "windGust", value) && value >= 0) {
+        details.wind_gusts = static_cast<float>(value);
+        details.has_gusts = true;
+    }
+    if (JsonNumber(now, "uv", value) && value >= 0) {
+        details.uv_index_max = static_cast<float>(value);
+        details.has_uv = true;
+    }
+
+    const int count = std::min<int>(cJSON_GetArraySize(days), WeatherDetails::kMaxDays);
+    for (int i = 0; i < count; ++i) {
+        auto item = cJSON_GetArrayItem(days, i);
+        if (i == 0) {
+            details.sunrise_minute = LocalMinute(JsonString(item, "sunriseTime"));
+            details.sunset_minute = LocalMinute(JsonString(item, "sunsetTime"));
+        }
+        auto summary = cJSON_GetObjectItemCaseSensitive(item, "summary");
+        auto daypart = cJSON_GetObjectItemCaseSensitive(summary, "day");
+        auto night = cJSON_GetObjectItemCaseSensitive(summary, "night");
+        double day_low = 0, day_high = 0, night_low = 0, night_high = 0;
+        if (!JsonNumber(daypart, "minTemperature", day_low) || !JsonNumber(daypart, "maxTemperature", day_high) ||
+            !JsonNumber(night, "minTemperature", night_low) || !JsonNumber(night, "maxTemperature", night_high)) {
+            break;
+        }
+        WeatherDay day{};
+        day.temp_min = static_cast<float>(std::min(day_low, night_low));
+        day.temp_max = static_cast<float>(std::max(day_high, night_high));
+        day.weather_code = MapYandexCondition(JsonString(daypart, "condition"));
+        double day_chance = -1, night_chance = -1;  // 0..1
+        JsonNumber(daypart, "precProbability", day_chance);
+        JsonNumber(night, "precProbability", night_chance);
+        const double chance = std::max(day_chance, night_chance);
+        day.precipitation_probability = chance >= 0 && chance <= 1 ? static_cast<uint8_t>(std::lround(chance * 100.0))
+                                                                   : kUnknownProbability;
+        details.days[i] = day;
+        details.day_count = static_cast<uint8_t>(i + 1);
+        if (i < 3) parsed.days[i] = day;
+    }
+    parsed.day_count = std::min<uint8_t>(details.day_count, 3);
+    details.valid = true;
     return true;
 }
 
@@ -375,7 +524,7 @@ bool ReadHttpJson(const char* operation, const std::string& url, std::string& bo
 // fixed-size tokenizer: no body buffer and no cJSON tree, so memory use does
 // not depend on the response size.
 // ---------------------------------------------------------------------------
-constexpr uint8_t kUnknownPrecipitationProbability = 255;
+constexpr uint8_t kUnknownPrecipitationProbability = kUnknownProbability;
 constexpr size_t kMaxMetNoBytes = 512 * 1024;
 
 int64_t DaysFromCivil(int64_t y, unsigned m, unsigned d) {
@@ -400,15 +549,12 @@ bool ParseIsoUtc(const char* text, int64_t& out) {
 int64_t FloorDiv(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
 // Maps a met.no symbol_code to the internal (WeatherAPI-style) condition code.
-uint16_t MapMetNoSymbol(const char* symbol, bool& has_day, bool& is_day) {
+uint16_t MapMetNoSymbol(const char* symbol) {
     std::string base(symbol);
-    has_day = false;
     const char* suffixes[] = {"_day", "_night", "_polartwilight"};
     for (const char* suffix : suffixes) {
         const size_t len = strlen(suffix);
         if (base.size() > len && base.compare(base.size() - len, len, suffix) == 0) {
-            has_day = true;
-            is_day = strcmp(suffix, "_day") == 0;
             base.resize(base.size() - len);
             break;
         }
@@ -439,7 +585,7 @@ public:
         for (size_t i = 0; i < size; ++i) Step(data[i]);
     }
 
-    bool Finish(WeatherData& out) {
+    bool Finish(WeatherData& out, WeatherDetails* details) {
         if (in_scalar_) {
             in_scalar_ = false;
             OnScalar();
@@ -456,6 +602,29 @@ public:
             out.days[i].precipitation_probability = kUnknownPrecipitationProbability;
             out.days[i].precipitation_mm = acc.precipitation_mm;
             out.days[i].has_precipitation = acc.has_precipitation;
+        }
+        if (details) {
+            // met.no compact has no UV or gusts; days end where the
+            // forecast stops covering a whole local day.
+            details->day_count = 0;
+            for (int i = 0; i < kDays && days_[i].has_temp; ++i) {
+                details->days[i] = i < 3 ? out.days[i] : WeatherDay{};
+                if (i >= 3) {
+                    const auto& acc = days_[i];
+                    details->days[i].temp_min = acc.temp_min;
+                    details->days[i].temp_max = acc.temp_max;
+                    details->days[i].weather_code = acc.has_symbol ? acc.code : 1009;
+                    details->days[i].precipitation_probability = kUnknownPrecipitationProbability;
+                    details->days[i].precipitation_mm = acc.precipitation_mm;
+                    details->days[i].has_precipitation = acc.has_precipitation;
+                }
+                details->day_count = static_cast<uint8_t>(i + 1);
+            }
+            details->pressure_hpa = current_pressure_;
+            details->has_pressure = has_current_pressure_;
+            details->cloud_cover = static_cast<uint8_t>(std::lround(current_cloud_cover_));
+            details->has_cloud_cover = has_current_cloud_cover_;
+            details->valid = true;
         }
         return true;
     }
@@ -477,6 +646,8 @@ private:
         bool valid = false;
         float temperature = 0, wind_speed = 0, wind_direction = 0, humidity = 0;
         bool has_temperature = false, has_wind = false, has_direction = false, has_humidity = false;
+        float pressure = 0, cloud_cover = 0;
+        bool has_pressure = false, has_cloud_cover = false;
         char symbol1[kTokenSize] = {}, symbol6[kTokenSize] = {}, symbol12[kTokenSize] = {};
         float precip1 = 0, precip6 = 0;
         bool has_precip1 = false, has_precip6 = false;
@@ -625,6 +796,12 @@ private:
             } else if (strcmp(key, "relative_humidity") == 0) {
                 entry_.humidity = number;
                 entry_.has_humidity = true;
+            } else if (strcmp(key, "air_pressure_at_sea_level") == 0) {
+                entry_.pressure = number;
+                entry_.has_pressure = true;
+            } else if (strcmp(key, "cloud_area_fraction") == 0) {
+                entry_.cloud_cover = number;
+                entry_.has_cloud_cover = true;
             }
         } else if (strcmp(key, "precipitation_amount") == 0) {
             if (strcmp(grand, "next_1_hours") == 0) {
@@ -664,13 +841,16 @@ private:
                 current_.precipitation_mm = entry_.precip1;
                 current_.has_precipitation = true;
             }
-            bool has_day = false, is_day = false;
-            current_.weather_code = symbol[0] ? MapMetNoSymbol(symbol, has_day, is_day) : 1009;
-            current_.is_day = has_day ? is_day : (local_hour >= 7 && local_hour < 19);
+            current_.weather_code = symbol[0] ? MapMetNoSymbol(symbol) : 1009;
             current_.has_apparent_temperature = false;
+            current_pressure_ = entry_.pressure;
+            has_current_pressure_ = entry_.has_pressure && entry_.pressure > 800 && entry_.pressure < 1200;
+            current_cloud_cover_ = entry_.cloud_cover;
+            has_current_cloud_cover_ =
+                entry_.has_cloud_cover && entry_.cloud_cover >= 0 && entry_.cloud_cover <= 100;
         }
 
-        if (day >= 0 && day < 3) {
+        if (day >= 0 && day < kDays) {
             DayAccumulator& acc = days_[day];
             if (!acc.has_temp) {
                 acc.temp_min = acc.temp_max = entry_.temperature;
@@ -690,8 +870,7 @@ private:
             const char* day_symbol = entry_.symbol6[0] ? entry_.symbol6 : symbol;
             const int distance = std::abs(local_hour - 12);
             if (day_symbol[0] && distance < acc.symbol_distance) {
-                bool has_day = false, is_day = false;
-                acc.code = MapMetNoSymbol(day_symbol, has_day, is_day);
+                acc.code = MapMetNoSymbol(day_symbol);
                 acc.has_symbol = true;
                 acc.symbol_distance = distance;
             }
@@ -716,13 +895,23 @@ private:
     int entries_ = 0;
     bool have_current_ = false;
     WeatherCurrent current_{};
-    DayAccumulator days_[3];
+    float current_pressure_ = 0, current_cloud_cover_ = 0;
+    bool has_current_pressure_ = false, has_current_cloud_cover_ = false;
+    static constexpr int kDays = WeatherDetails::kMaxDays;
+    DayAccumulator days_[kDays];
 };
 
-// Streams an HTTPS GET body into `sink` in small chunks.
+// Makes StreamHttp send a JSON POST with the Yandex key instead of a GET.
+struct YandexPost {
+    std::string key;
+    std::string body;
+    int status = -1;  // out: HTTP status, -1 without a connection
+};
+
+// Streams an HTTPS response body into `sink` in small chunks.
 bool StreamHttp(const char* operation, const std::string& url, const char* user_agent,
                 size_t max_bytes, const std::function<void(const char*, size_t)>& sink,
-                std::string& error) {
+                std::string& error, YandexPost* post = nullptr) {
     const int64_t start_us = esp_timer_get_time();
     ESP_LOGI(kTag, "WEATHER_HTTP_START op=%s", operation);
     LogMemory("http_before_open");
@@ -735,7 +924,12 @@ bool StreamHttp(const char* operation, const std::string& url, const char* user_
     http->SetTimeout(10000);
     http->SetHeader("Accept", "application/json");
     if (user_agent) http->SetHeader("User-Agent", user_agent);
-    if (!http->Open("GET", url)) {
+    if (post) {
+        http->SetHeader("Content-Type", "application/json");
+        http->SetHeader("X-Yandex-Weather-Key", post->key);
+        http->SetContent(std::move(post->body));
+    }
+    if (!http->Open(post ? "POST" : "GET", url)) {
         error = "http_open_failed";
         http.reset();
         ESP_LOGW(kTag, "WEATHER_HTTP_END op=%s ok=0 error=%s elapsed_ms=%u", operation,
@@ -743,6 +937,7 @@ bool StreamHttp(const char* operation, const std::string& url, const char* user_
         return false;
     }
     const int status = http->GetStatusCode();
+    if (post) post->status = status;
     ESP_LOGI(kTag, "WEATHER_HTTP_HEADERS op=%s status=%d content_length=%u", operation, status,
              static_cast<unsigned>(http->GetBodyLength()));
     if (status != 200) {
@@ -774,8 +969,36 @@ bool StreamHttp(const char* operation, const std::string& url, const char* user_
 
 // Provider that answered last; tried first on the next refresh (also after a
 // reboot) so a blocked provider does not cost a connection timeout every time.
-// Persisted in NVS namespace "weather", key "provider" (0 Open-Meteo, 1 met.no).
-enum class WeatherProvider : int { OpenMeteo = 0, MetNo = 1 };
+// Persisted in NVS namespace "weather", key "provider" (0 Open-Meteo, 1 met.no,
+// 2 Yandex).
+enum class WeatherProvider : int { OpenMeteo = 0, MetNo = 1, Yandex = 2 };
+
+WeatherProvider ToProvider(int value) {
+    return value == static_cast<int>(WeatherProvider::MetNo)    ? WeatherProvider::MetNo
+           : value == static_cast<int>(WeatherProvider::Yandex) ? WeatherProvider::Yandex
+                                                                : WeatherProvider::OpenMeteo;
+}
+
+const char* ProviderName(WeatherProvider provider) {
+    return provider == WeatherProvider::MetNo    ? "met_no"
+           : provider == WeatherProvider::Yandex ? "yandex"
+                                                 : "open_meteo";
+}
+
+// Yandex key and the time of the last request. Loaded from NVS on the main
+// task; the weather worker (PSRAM stack) uses these copies only.
+std::mutex g_yandex_mutex;
+std::string g_yandex_key;
+std::atomic<bool> g_yandex_has_key{false};
+std::atomic<int32_t> g_yandex_last_request{0};  // epoch seconds, 0 = never
+std::atomic<int> g_yandex_status{0};
+
+bool YandexRequestAllowed(time_t now) {
+    const int64_t last = g_yandex_last_request.load();
+    // now < last: the clock was set back, do not wait for it to catch up.
+    return last == 0 || now < last || now - last >= WeatherService::kYandexIntervalSeconds;
+}
+
 constexpr int kProviderNotLoaded = -1;
 std::atomic<int> g_preferred_provider{kProviderNotLoaded};
 
@@ -787,21 +1010,22 @@ WeatherProvider LoadPreferredProviderFromNvs() {
     int value = g_preferred_provider.load();
     if (value == kProviderNotLoaded) {
         Settings settings("weather", false);
-        value = settings.GetInt("provider", static_cast<int>(WeatherProvider::OpenMeteo));
-        if (value != static_cast<int>(WeatherProvider::MetNo)) {
-            value = static_cast<int>(WeatherProvider::OpenMeteo);
-        }
+        value = static_cast<int>(ToProvider(settings.GetInt("provider", 0)));
         g_preferred_provider.store(value);
-        ESP_LOGI(kTag, "WEATHER_PROVIDER_LOADED provider=%s",
-                 value == static_cast<int>(WeatherProvider::MetNo) ? "met_no" : "open_meteo");
+        {
+            std::lock_guard<std::mutex> lock(g_yandex_mutex);
+            g_yandex_key = settings.GetString("yandex_key");
+            g_yandex_has_key = !g_yandex_key.empty();
+        }
+        g_yandex_last_request = settings.GetInt("yandex_ts", 0);
+        ESP_LOGI(kTag, "WEATHER_PROVIDER_LOADED provider=%s yandex_key=%d", ProviderName(ToProvider(value)),
+                 g_yandex_has_key.load() ? 1 : 0);
     }
     return static_cast<WeatherProvider>(value);
 }
 
 WeatherProvider PreferredProvider() {
-    const int value = g_preferred_provider.load();
-    return value == static_cast<int>(WeatherProvider::MetNo) ? WeatherProvider::MetNo
-                                                              : WeatherProvider::OpenMeteo;
+    return ToProvider(g_preferred_provider.load());
 }
 
 void SavePreferredProvider(WeatherProvider provider) {
@@ -813,8 +1037,7 @@ void SavePreferredProvider(WeatherProvider provider) {
     Application::GetInstance().Schedule([value]() {
         Settings settings("weather", true);
         settings.SetInt("provider", value);
-        ESP_LOGI(kTag, "WEATHER_PROVIDER_SAVED provider=%s",
-                 value == static_cast<int>(WeatherProvider::MetNo) ? "met_no" : "open_meteo");
+        ESP_LOGI(kTag, "WEATHER_PROVIDER_SAVED provider=%s", ProviderName(ToProvider(value)));
     });
 }
 
@@ -847,7 +1070,7 @@ void AddWeatherJson(cJSON* result, const WeatherLocation& location, const Weathe
     if (data.current.has_precipitation)
         cJSON_AddNumberToObject(result, "precipitation_mm", data.current.precipitation_mm);
     cJSON* forecast = cJSON_AddArrayToObject(result, "forecast");
-    for (uint8_t i = 0; i < std::min<uint8_t>(forecast_days, 3); ++i) {
+    for (uint8_t i = 0; i < std::min<uint8_t>(forecast_days, data.day_count); ++i) {
         const auto& day = data.days[i];
         cJSON* item = cJSON_CreateObject();
         cJSON_AddNumberToObject(item, "day_offset", i);
@@ -1006,11 +1229,49 @@ void WeatherService::RegisterMcpTools() {
 int WeatherService::GetSelectedProvider() const { return static_cast<int>(PreferredProvider()); }
 
 void WeatherService::SelectProvider(int provider) {
-    const WeatherProvider chosen = provider == static_cast<int>(WeatherProvider::MetNo) ? WeatherProvider::MetNo
-                                                                                        : WeatherProvider::OpenMeteo;
+    const WeatherProvider chosen = ToProvider(provider);
     if (PreferredProvider() == chosen) return;
     SavePreferredProvider(chosen);  // NVS written on the main task
     Refresh("provider");
+}
+
+bool WeatherService::SetYandexKey(const std::string& key) {
+    if (key.size() > kMaxYandexKeyLength) return false;
+    for (const char c : key) {
+        if (c <= ' ' || c > '~') return false;  // it goes into an HTTP header
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_yandex_mutex);
+        // A fresh key works only after some minutes: saving a rejected key once
+        // more asks again without waiting for the hour to pass.
+        if (g_yandex_key == key && (key.empty() || g_yandex_status.load() != 403)) return true;
+        Settings settings(kSettingsNamespace, true);
+        if (!settings.IsOpen()) return false;
+        if (key.empty()) {
+            settings.EraseKey("yandex_key");
+        } else if (!settings.TrySetString("yandex_key", key)) {
+            return false;
+        }
+        // A new key has its own quota: its first request goes out at once.
+        settings.SetInt("yandex_ts", 0);
+        if (!settings.Commit()) return false;
+        g_yandex_key = key;
+        g_yandex_has_key = !key.empty();
+    }
+    g_yandex_last_request = 0;
+    g_yandex_status = 0;
+    ESP_LOGI(kTag, "WEATHER_YANDEX_KEY configured=%d", key.empty() ? 0 : 1);
+    return true;
+}
+
+bool WeatherService::HasYandexKey() const { return g_yandex_has_key.load(); }
+int WeatherService::GetYandexStatus() const { return g_yandex_status.load(); }
+
+bool WeatherService::HoldYandexData(time_t now) const {
+    return PreferredProvider() == WeatherProvider::Yandex && data_.valid &&
+           data_.provider == static_cast<int8_t>(WeatherProvider::Yandex) &&
+           now >= data_.last_successful_update &&
+           now - data_.last_successful_update < kYandexIntervalSeconds;
 }
 
 void WeatherService::Initialize() {
@@ -1067,12 +1328,24 @@ void WeatherService::Tick() {
     const bool time_valid = IsTimeValid();
     const bool radio_active = InternetRadioPlayer::GetInstance().IsActive();
     const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    const time_t wall_now = time(nullptr);
+    // Yandex is chosen but other data are shown (new key, hourly limit over).
+    const bool yandex_ready = PreferredProvider() == WeatherProvider::Yandex && g_yandex_has_key.load() &&
+                              YandexRequestAllowed(wall_now);
     portENTER_CRITICAL(&lock_);
     pending = pending_refresh_;
     has_data = data_.valid;
     ready = !kRequiresReadyGate || (application_idle_ && audio_ready_);
     due = network_connected_ && time_valid && !data_.request_active && ready && !radio_active &&
-          (pending || !data_.valid || now - last_attempt_ms_ >= kUpdateIntervalMs);
+          (pending || !data_.valid || now - last_attempt_ms_ >= kUpdateIntervalMs ||
+           (yandex_ready && data_.provider != static_cast<int8_t>(WeatherProvider::Yandex)));
+    if (time_valid && HoldYandexData(wall_now)) {
+        due = false;
+        if (data_.stale) {  // the cache of a recent reboot is still current
+            data_.stale = false;
+            ++data_.generation;
+        }
+    }
     if (network_connected_ && !time_valid && !time_wait_logged_) {
         time_wait_logged_ = true;
         log_wait = true;
@@ -1142,10 +1415,17 @@ bool WeatherService::Refresh(const char* reason) {
     const bool radio_active = InternetRadioPlayer::GetInstance().IsActive();
     const bool time_valid = IsTimeValid();
     bool request_already_active = false;
+    const time_t wall_now = time(nullptr);
     portENTER_CRITICAL(&lock_);
     if (!network_connected_) {
         portEXIT_CRITICAL(&lock_);
         return false;
+    }
+    if (time_valid && HoldYandexData(wall_now)) {
+        pending_refresh_ = false;
+        portEXIT_CRITICAL(&lock_);
+        ESP_LOGI(kTag, "WEATHER_REFRESH_SKIPPED reason=%s yandex_hourly_limit=1", reason);
+        return true;
     }
     const bool safe = time_valid && (!kRequiresReadyGate || (application_idle_ && audio_ready_)) && !radio_active;
     if (data_.request_active || !safe) {
@@ -1202,10 +1482,11 @@ void WeatherService::RunRefresh() {
         return;
     }
     WeatherData parsed{};
+    WeatherDetails details{};
     std::string error;
     const auto location = GetLocation();
     LogMemory("worker_refresh_start");
-    const bool ok = FetchWeather(location, 3, parsed, error);
+    const bool ok = FetchWeather(location, WeatherDetails::kMaxDays, parsed, &details, error);
     const bool radio_active_after_http = InternetRadioPlayer::GetInstance().IsActive();
     bool still_allowed = false;
     portENTER_CRITICAL(&lock_);
@@ -1227,10 +1508,11 @@ void WeatherService::RunRefresh() {
         parsed.last_successful_update = time(nullptr);
         parsed.valid = true;
     }
-    CompletePersistentRefresh(parsed, ok ? nullptr : error.c_str(), location.provider_id);
+    CompletePersistentRefresh(parsed, details, ok ? nullptr : error.c_str(), location.provider_id);
 }
 
-void WeatherService::CompletePersistentRefresh(const WeatherData& parsed, const char* failure,
+void WeatherService::CompletePersistentRefresh(const WeatherData& parsed, const WeatherDetails& details,
+                                               const char* failure,
                                                const std::string& source_location_id) {
     {
         std::lock_guard<std::mutex> lock(location_mutex_);
@@ -1256,6 +1538,7 @@ void WeatherService::CompletePersistentRefresh(const WeatherData& parsed, const 
         result.generation = data_.generation + 1;
         result.refresh_deferred = rerun_pending;
         data_ = result;
+        details_ = details;
     } else {
         data_.request_active = false;
         data_.refresh_deferred = rerun_pending;
@@ -1265,7 +1548,7 @@ void WeatherService::CompletePersistentRefresh(const WeatherData& parsed, const 
     }
     portEXIT_CRITICAL(&lock_);
     if (parsed.valid) {
-        SaveCache(parsed);
+        SaveCache(parsed, details, GetLocation());
         ESP_LOGI(kTag, "WEATHER_UPDATE_OK timestamp=%lld", static_cast<long long>(parsed.last_successful_update));
     } else {
         ESP_LOGE(kTag, "WEATHER_UPDATE_FAILED reason=%s keeping_cached_data=%d",
@@ -1275,40 +1558,96 @@ void WeatherService::CompletePersistentRefresh(const WeatherData& parsed, const 
 }
 
 bool WeatherService::FetchWeather(const WeatherLocation& location, uint8_t forecast_days,
-                                  WeatherData& parsed, std::string& error) {
+                                  WeatherData& parsed, WeatherDetails* details, std::string& error) {
     const WeatherProvider preferred = PreferredProvider();
-    const WeatherProvider order[2] = {
-        preferred, preferred == WeatherProvider::OpenMeteo ? WeatherProvider::MetNo
-                                                           : WeatherProvider::OpenMeteo};
+    WeatherProvider order[3];
+    int count = 0;
+    if (preferred == WeatherProvider::Yandex && details && g_yandex_has_key.load() &&
+        YandexRequestAllowed(time(nullptr))) {
+        order[count++] = WeatherProvider::Yandex;
+    }
+    const bool met_no_first = preferred == WeatherProvider::MetNo;
+    order[count++] = met_no_first ? WeatherProvider::MetNo : WeatherProvider::OpenMeteo;
+    order[count++] = met_no_first ? WeatherProvider::OpenMeteo : WeatherProvider::MetNo;
     std::string first_error;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < count; ++i) {
         std::string attempt_error;
         WeatherData attempt = parsed;
-        const bool ok = order[i] == WeatherProvider::OpenMeteo
-                            ? FetchOpenMeteo(location, forecast_days, attempt, attempt_error)
-                            : FetchMetNo(location, attempt, attempt_error);
+        attempt.day_count = 3;  // the previous data may have had fewer
+        WeatherDetails attempt_details{};
+        WeatherDetails* const wanted_details = details ? &attempt_details : nullptr;
+        const bool ok = order[i] == WeatherProvider::Yandex ? FetchYandex(location, attempt, attempt_details, attempt_error)
+                        : order[i] == WeatherProvider::OpenMeteo
+                            ? FetchOpenMeteo(location, forecast_days, attempt, wanted_details, attempt_error)
+                            : FetchMetNo(location, attempt, wanted_details, attempt_error);
         if (ok) {
             parsed = attempt;
+            if (details) *details = attempt_details;
             parsed.provider = static_cast<int8_t>(order[i]);
             if (order[i] != preferred) {
-                ESP_LOGW(kTag, "WEATHER_PROVIDER_SWITCH to=%s after=%s",
-                         order[i] == WeatherProvider::MetNo ? "met_no" : "open_meteo",
-                         first_error.c_str());
+                ESP_LOGW(kTag, "WEATHER_PROVIDER_SWITCH to=%s after=%s", ProviderName(order[i]),
+                         first_error.empty() ? "yandex_not_available" : first_error.c_str());
             }
             // The choice is the user's (Settings): a fallback does not replace it.
             return true;
         }
         if (i == 0) first_error = attempt_error;
         ESP_LOGW(kTag, "WEATHER_PROVIDER_FAILED provider=%s error=%s",
-                 order[i] == WeatherProvider::MetNo ? "met_no" : "open_meteo", attempt_error.c_str());
+                 ProviderName(order[i]), attempt_error.c_str());
     }
     ESP_LOGW(kTag, "WEATHER_ALL_PROVIDERS_FAILED first=%s", first_error.c_str());
     error = "weather_sources_unavailable";
     return false;
 }
 
+bool WeatherService::FetchYandex(const WeatherLocation& location, WeatherData& parsed,
+                                 WeatherDetails& details, std::string& error) {
+    YandexPost post;
+    {
+        std::lock_guard<std::mutex> lock(g_yandex_mutex);
+        post.key = g_yandex_key;
+    }
+    if (post.key.empty()) {
+        error = "yandex_no_key";
+        return false;
+    }
+    char query[640];
+    snprintf(query, sizeof(query), kYandexQuery, location.latitude, location.longitude);
+    // The query has no characters that JSON must escape.
+    post.body = std::string("{\"query\":\"") + query + "\"}";
+
+    // Every attempt counts, also a failed one. NVS is written on the main task.
+    const int32_t now = static_cast<int32_t>(time(nullptr));
+    g_yandex_last_request = now;
+    Application::GetInstance().Schedule([now]() {
+        // A key saved meanwhile has reset the time: keep the reset.
+        if (g_yandex_last_request.load() != now) return;
+        Settings settings(kSettingsNamespace, true);
+        settings.SetInt("yandex_ts", now);
+    });
+
+    std::string body;
+    const bool received = StreamHttp("forecast_yandex", kYandexUrl, nullptr, kMaxResponseBytes,
+                                     [&body](const char* data, size_t size) { body.append(data, size); }, error, &post);
+    g_yandex_status = post.status;
+    if (!received) return false;
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> json(cJSON_ParseWithLength(body.data(), body.size()), &cJSON_Delete);
+    if (!json || !ParseYandexResponse(json.get(), parsed, details)) {
+        g_yandex_status = -2;
+        error = "invalid_weather_response";
+        auto errors = cJSON_GetObjectItemCaseSensitive(json.get(), "errors");
+        ESP_LOGW(kTag, "WEATHER_PARSE_FAILED provider=yandex bytes=%u message=%.160s",
+                 static_cast<unsigned>(body.size()), JsonString(cJSON_GetArrayItem(errors, 0), "message"));
+        return false;
+    }
+    ESP_LOGI(kTag, "WEATHER_PARSE_OK provider=yandex city=%s temp=%.1f code=%u days=%u sunrise=%d uv=%d bytes=%u",
+             location.name.c_str(), parsed.current.temperature, parsed.current.weather_code, details.day_count,
+             details.sunrise_minute, details.has_uv ? 1 : 0, static_cast<unsigned>(body.size()));
+    return true;
+}
+
 bool WeatherService::FetchMetNo(const WeatherLocation& location, WeatherData& parsed,
-                                std::string& error) {
+                                WeatherDetails* details, std::string& error) {
     // met.no rejects coordinates with more than four decimals and requires an
     // identifying User-Agent.
     char url[160];
@@ -1347,28 +1686,39 @@ bool WeatherService::FetchMetNo(const WeatherLocation& location, WeatherData& pa
                     [&parser](const char* data, size_t size) { parser->Feed(data, size); }, error)) {
         return false;
     }
-    if (parser->syntax_overflow() || !parser->Finish(parsed)) {
+    if (parser->syntax_overflow() || !parser->Finish(parsed, details)) {
         error = "invalid_weather_response";
         ESP_LOGW(kTag, "WEATHER_PARSE_FAILED provider=met_no entries=%d overflow=%d",
                  parser->entries(), parser->syntax_overflow() ? 1 : 0);
         return false;
     }
-    ESP_LOGI(kTag, "WEATHER_PARSE_OK provider=met_no city=%s temp=%.1f code=%u entries=%d elapsed_ms=%u",
+    // Its symbols name day and night only when the sky is not overcast.
+    parsed.current.is_day = sun::IsUp(now_utc, location.latitude, location.longitude);
+    if (details && !sun::RiseAndSet(now_utc, local_offset_s, location.latitude, location.longitude,
+                                    &details->sunrise_minute, &details->sunset_minute)) {
+        details->sunrise_minute = details->sunset_minute = -1;
+    }
+    ESP_LOGI(kTag, "WEATHER_PARSE_OK provider=met_no city=%s temp=%.1f code=%u day=%d entries=%d elapsed_ms=%u",
              location.name.c_str(), parsed.current.temperature, parsed.current.weather_code,
-             parser->entries(), static_cast<unsigned>((esp_timer_get_time() - start_us) / 1000));
+             parsed.current.is_day ? 1 : 0, parser->entries(), static_cast<unsigned>((esp_timer_get_time() - start_us) / 1000));
     return true;
 }
 
 bool WeatherService::FetchOpenMeteo(const WeatherLocation& location, uint8_t forecast_days,
-                                    WeatherData& parsed, std::string& error) {
-    forecast_days = std::max<uint8_t>(1, std::min<uint8_t>(forecast_days, 3));
+                                    WeatherData& parsed, WeatherDetails* details, std::string& error) {
+    forecast_days = std::max<uint8_t>(
+        1, std::min<uint8_t>(forecast_days, details ? WeatherDetails::kMaxDays : 3));
+    // The detailed page's fields ride on the same request; one-off forecasts skip them.
+    const char* extra_current = details ? ",pressure_msl,wind_gusts_10m,cloud_cover" : "";
+    const char* extra_daily = details ? ",sunrise,sunset,uv_index_max" : "";
     char url[768];
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f&"
              "current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,"
-             "wind_speed_10m,wind_direction_10m,is_day&daily=temperature_2m_min,temperature_2m_max,weather_code,"
-             "precipitation_probability_max,precipitation_sum&forecast_days=%u&timezone=auto&wind_speed_unit=ms",
-             location.latitude, location.longitude, static_cast<unsigned>(forecast_days));
+             "wind_speed_10m,wind_direction_10m,is_day%s&daily=temperature_2m_min,temperature_2m_max,weather_code,"
+             "precipitation_probability_max,precipitation_sum%s&forecast_days=%u&timezone=auto&wind_speed_unit=ms",
+             location.latitude, location.longitude, extra_current, extra_daily,
+             static_cast<unsigned>(forecast_days));
     ESP_LOGI(kTag, "WEATHER_HTTP_START city=%s lat=%.5f lon=%.5f days=%u", location.name.c_str(),
              location.latitude, location.longitude, static_cast<unsigned>(forecast_days));
     std::string body;
@@ -1378,7 +1728,7 @@ bool WeatherService::FetchOpenMeteo(const WeatherLocation& location, uint8_t for
              static_cast<unsigned>(body.size()));
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> json(
         cJSON_ParseWithLength(body.data(), body.size()), &cJSON_Delete);
-    const bool parse_ok = json && ParseOpenMeteoResponse(json.get(), forecast_days, parsed);
+    const bool parse_ok = json && ParseOpenMeteoResponse(json.get(), forecast_days, parsed, details);
     ESP_LOGI(kTag, "WEATHER_JSON_PARSE_DONE op=forecast ok=%d elapsed_ms=%u", parse_ok ? 1 : 0,
              static_cast<unsigned>((esp_timer_get_time() - parse_start_us) / 1000));
     if (!parse_ok) {
@@ -1719,12 +2069,16 @@ void WeatherService::RunOneOffWeather(const std::shared_ptr<Request>& request) {
     const WeatherData cached = GetSnapshot();
     const auto persistent_location = GetLocation();
     const time_t now = time(nullptr);
+    // Yandex data are renewed hourly: answer with what the screen shows.
+    const time_t cache_ttl = cached.provider == static_cast<int8_t>(WeatherProvider::Yandex)
+                                 ? static_cast<time_t>(kYandexIntervalSeconds)
+                                 : kMcpCacheTtlSeconds;
     const bool cache_location_matches =
         std::abs(location.latitude - persistent_location.latitude) < 0.000001 &&
         std::abs(location.longitude - persistent_location.longitude) < 0.000001;
     if (request->candidate_id.empty() && cached.valid && !cached.stale &&
         cached.last_successful_update > 0 && now >= cached.last_successful_update &&
-        now - cached.last_successful_update <= kMcpCacheTtlSeconds && cache_location_matches) {
+        now - cached.last_successful_update <= cache_ttl && cache_location_matches) {
         cJSON* result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
         cJSON_AddBoolToObject(result, "stale", false);
@@ -1748,7 +2102,7 @@ void WeatherService::RunOneOffWeather(const std::shared_ptr<Request>& request) {
         return;
     }
     WeatherData data{};
-    if (!FetchWeather(location, request->forecast_days, data, error)) {
+    if (!FetchWeather(location, request->forecast_days, data, nullptr, error)) {
         if (request->callback) request->callback(JsonError(error.c_str()));
         return;
     }
@@ -1795,6 +2149,7 @@ bool WeatherService::SetLocationByCandidate(const std::string& candidate_id, std
     data_.stale = false;
     data_.last_request_failed = false;
     ++data_.generation;
+    details_.valid = false;
     portEXIT_CRITICAL(&lock_);
     ESP_LOGI(kTag, "WEATHER_LOCATION_CHANGED city=%s country=%s lat=%.5f lon=%.5f",
              location.name.c_str(), location.country.c_str(), location.latitude, location.longitude);
@@ -1866,7 +2221,18 @@ bool WeatherService::LoadCache() {
         ESP_LOGW(kTag, "WEATHER_CACHE_INVALID");
         return false;
     }
+    const auto location = GetLocation();
+    if (std::abs(record.latitude - location.latitude) > 0.0001 ||
+        std::abs(record.longitude - location.longitude) > 0.0001) {
+        ESP_LOGI(kTag, "WEATHER_CACHE_IGNORED reason=other_city");
+        return false;
+    }
+    WeatherDetails cached_details{};
+    memcpy(&cached_details, record.details, sizeof(cached_details));
+    cached_details.day_count = std::min<uint8_t>(cached_details.day_count, WeatherDetails::kMaxDays);
     WeatherData cached{};
+    if (cached_details.valid) cached.day_count = std::min<uint8_t>(cached_details.day_count, 3);
+    cached.provider = record.provider;
     cached.current.temperature = record.temperature;
     cached.current.apparent_temperature = record.apparent_temperature;
     cached.current.wind_speed = record.wind_speed;
@@ -1892,13 +2258,15 @@ bool WeatherService::LoadCache() {
     cached.stale = true;
     portENTER_CRITICAL(&lock_);
     data_ = cached;
+    details_ = cached_details;
     portEXIT_CRITICAL(&lock_);
     ESP_LOGI(kTag, "WEATHER_CACHE_LOADED timestamp=%lld bytes=%u", static_cast<long long>(cached.last_successful_update),
              static_cast<unsigned>(sizeof(record)));
     return true;
 }
 
-bool WeatherService::SaveCache(const WeatherData& data) const {
+bool WeatherService::SaveCache(const WeatherData& data, const WeatherDetails& details,
+                               const WeatherLocation& location) const {
     WeatherCacheRecord record{};
     record.magic = kCacheMagic;
     record.version = kCacheVersion;
@@ -1921,6 +2289,10 @@ bool WeatherService::SaveCache(const WeatherData& data) const {
                           static_cast<uint8_t>(data.days[i].has_precipitation ? 1 : 0),
                           data.days[i].precipitation_mm};
     }
+    record.latitude = location.latitude;
+    record.longitude = location.longitude;
+    record.provider = data.provider;
+    memcpy(record.details, &details, sizeof(details));
     record.checksum = CacheChecksum(&record, offsetof(WeatherCacheRecord, checksum));
     unlink(kCacheTmpPath);
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(kCacheTmpPath, "wb"), &fclose);
@@ -1947,9 +2319,17 @@ bool WeatherService::IsRequestActive() const {
 }
 
 WeatherData WeatherService::GetSnapshot() const {
+    const time_t wall_now = time(nullptr);
     portENTER_CRITICAL(&lock_);
     WeatherData copy = data_;
-    if (copy.valid && static_cast<uint32_t>(esp_timer_get_time() / 1000) - last_attempt_ms_ >= kUpdateIntervalMs) copy.stale = true;
+    if (copy.valid && !HoldYandexData(wall_now) && static_cast<uint32_t>(esp_timer_get_time() / 1000) - last_attempt_ms_ >= kUpdateIntervalMs) copy.stale = true;
+    portEXIT_CRITICAL(&lock_);
+    return copy;
+}
+
+WeatherDetails WeatherService::GetDetails() const {
+    portENTER_CRITICAL(&lock_);
+    WeatherDetails copy = details_;
     portEXIT_CRITICAL(&lock_);
     return copy;
 }

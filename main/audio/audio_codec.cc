@@ -35,6 +35,15 @@ void AudioCodec::OutputData(const int16_t* data, size_t samples) {
     }
 }
 
+void AudioCodec::OutputStereoData(const int16_t* data, size_t frames) {
+    if (data == nullptr || frames == 0) return;
+    std::vector<int16_t> mono(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        mono[i] = static_cast<int16_t>((static_cast<int32_t>(data[i * 2]) + data[i * 2 + 1]) / 2);
+    }
+    Write(mono.data(), static_cast<int>(frames));
+}
+
 bool AudioCodec::InputData(std::vector<int16_t>& data) {
     int samples = Read(data.data(), data.size());
     if (samples > 0) {

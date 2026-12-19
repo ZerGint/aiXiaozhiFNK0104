@@ -3,6 +3,7 @@
 #ifndef RADIO_STORAGE_H
 #define RADIO_STORAGE_H
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -33,6 +34,9 @@ public:
     // Size and mtime of the favorites file (one stat(), 0 when missing), so
     // the UI can tell whether its favorites snapshot is stale.
     uint64_t GetFavoritesStamp();
+    // Grows when a station is added to or removed from the favorites, by touch or
+    // by voice. No SD card access and no lock: the UI reads it on every update.
+    uint32_t GetFavoritesRevision() const { return favorites_revision_.load(); }
 
     // Catalog API (/sdcard/radio_catalog.json)
     bool LoadCatalog(std::vector<RadioStationInfo>& stations, std::string& err_msg);
@@ -56,6 +60,8 @@ private:
     RadioStorage(const RadioStorage&) = delete;
     RadioStorage& operator=(const RadioStorage&) = delete;
 
+    std::vector<RadioStationInfo> SearchCatalogOnly(const std::string& query, const std::string& countrycode,
+                                                    const std::string& language, const std::string& tag, int limit);
     bool LoadJsonFile(const char* path, std::vector<RadioStationInfo>& stations, std::string& err_msg);
     bool SaveJsonFileAtomic(const char* target_path, const char* tmp_path, const std::vector<RadioStationInfo>& stations, std::string& err_msg);
 
@@ -67,6 +73,10 @@ private:
     std::vector<RadioStationInfo> catalog_cache_;
     bool catalog_cache_loaded_ = false;
     uint32_t catalog_generation_ = 0;
+    std::atomic<uint32_t> favorites_revision_{0};
+
+    std::string AddFavoriteToFile(const std::string& uuid);
+    std::string RemoveFavoriteFromFile(const std::string& uuid);
 };
 
 #endif // RADIO_STORAGE_H

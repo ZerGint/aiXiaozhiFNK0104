@@ -20,51 +20,10 @@
 
 namespace {
 
-// Lower case (Latin and Russian letters), punctuation as single spaces: the form names are compared in.
-std::string Normalize(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    bool space = true;
-    for (size_t i = 0; i < text.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c < 0x80 && !std::isalnum(c)) {
-            if (!space) out.push_back(' ');
-            space = true;
-            continue;
-        }
-        space = false;
-        if ((c == 0xD0 || c == 0xD1) && i + 1 < text.size()) {
-            unsigned char d = static_cast<unsigned char>(text[++i]);
-            if (c == 0xD0 && d >= 0x90 && d <= 0x9F) d += 0x20;                  // А-П
-            else if (c == 0xD0 && d >= 0xA0 && d <= 0xAF) c = 0xD1, d -= 0x20;   // Р-Я
-            else if ((c == 0xD0 && d == 0x81) || (c == 0xD1 && d == 0x91)) c = 0xD0, d = 0xB5;  // Ё, ё -> е
-            out.push_back(static_cast<char>(c));
-            out.push_back(static_cast<char>(d));
-            continue;
-        }
-        out.push_back(static_cast<char>(c < 0x80 ? std::tolower(c) : c));
-    }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
-}
-
-std::vector<std::string> Words(const std::string& text) {
-    std::vector<std::string> words;
-    const std::string normalized = Normalize(text);
-    size_t begin = 0;
-    while (begin < normalized.size()) {
-        size_t end = normalized.find(' ', begin);
-        if (end == std::string::npos) end = normalized.size();
-        words.push_back(normalized.substr(begin, end - begin));
-        begin = end + 1;
-    }
-    return words;
-}
-
-bool HasAllWords(const std::string& name, const std::vector<std::string>& words) {
-    return std::all_of(words.begin(), words.end(),
-                       [&](const std::string& word) { return name.find(word) != std::string::npos; });
-}
+// The shared forms of audius_parse.h: lower case, punctuation as single spaces.
+std::string Normalize(std::string_view text) { return NormalizeMusicName(text); }
+std::vector<std::string> Words(const std::string& text) { return MusicNameWords(text); }
+bool HasAllWords(const std::string& name, const std::vector<std::string>& words) { return HasAllMusicWords(name, words); }
 
 std::string FileTitle(std::string_view path) {
     const size_t slash = path.find_last_of('/');
@@ -131,30 +90,76 @@ std::string KnownName(const std::string& value, const std::vector<const char*>& 
     return "";
 }
 
+// The track that answers a request: every word asked for is in its artist or title. With `artist_strict` (Bandcamp,
+// whose list is the songs of that artist) the words of the artist must also be in its artist. The others go to
+// `alternatives`.
+const AudiusTrack* Pick(const std::vector<AudiusTrack>& tracks, const std::string& artist, const std::string& asked,
+                        bool artist_strict, std::vector<std::string>* alternatives) {
+    const std::vector<std::string> artist_words = artist_strict ? Words(artist) : std::vector<std::string>();
+    const std::vector<std::string> words = Words(asked);
+    for (const auto& track : tracks) {
+        if (HasAllWords(Normalize(track.artist), artist_words) &&
+            HasAllWords(Normalize(track.artist + " " + track.title), words))
+            return &track;
+        if (alternatives != nullptr && alternatives->size() < 6)
+            alternatives->push_back(track.title + " - " + track.artist);
+    }
+    return nullptr;
+}
+
+// The second source, Bandcamp (as on the P4): its answer becomes the Bandcamp list. Empty when the song is not there or
+// the site did not answer.
+std::string PlayFromBandcamp(const std::string& artist, const std::string& asked) {
+    auto& bandcamp = AudiusMusic::Bandcamp();
+    std::vector<AudiusTrack> tracks;
+    if (!bandcamp.Search(asked, "", "", &tracks) || tracks.empty()) return "";
+    const AudiusTrack* pick = Pick(tracks, artist, asked, true, nullptr);
+    if (pick == nullptr) return "";
+    bandcamp.PlayId(pick->id);
+    return Started("bandcamp", pick->title, pick->artist);
+}
+
+// Online music: Audius first, then Bandcamp, each only when it is switched on in the sound settings.
 std::string PlayFromAudius(const std::string& song, const std::string& artist, const std::string& mood,
                            const std::string& genre) {
     esp_netif_t* netif = esp_netif_get_default_netif();
     if (netif == nullptr || !esp_netif_is_netif_up(netif)) return Failed("Network not available");
     std::string asked = artist;
     if (!song.empty()) asked += (asked.empty() ? "" : " ") + song;
+    const bool audius_on = AudiusMusic::SourceEnabled(AudiusMusic::Source::Audius);
+    const bool bandcamp_on = AudiusMusic::SourceEnabled(AudiusMusic::Source::Bandcamp);
     auto& audius = AudiusMusic::GetInstance();
     std::vector<AudiusTrack> tracks;
-    if (!audius.Search(asked, mood, genre, &tracks) || tracks.empty())
-        return Failed("Nothing was found in Audius or it did not answer");
-    const AudiusTrack* pick = asked.empty() ? &tracks.front() : nullptr;
+    if (asked.empty()) {  // a queue by mood and genre: Audius only
+        if (!audius_on)
+            return Failed("Audius is switched off in the sound settings of the device, so music by genre or mood is not "
+                          "available: tell the user.");
+        if (!audius.Search(asked, mood, genre, &tracks) || tracks.empty())
+            return Failed("Nothing was found in Audius or it did not answer");
+        audius.PlayId(tracks.front().id);
+        return Started("audius", tracks.front().title, tracks.front().artist);
+    }
+    if (!audius_on && !bandcamp_on)
+        return Failed("Online music (Audius and Bandcamp) is switched off in the sound settings of the device: tell the "
+                      "user.");
     std::vector<std::string> alternatives;
-    const std::vector<std::string> words = Words(asked);
-    for (size_t i = 0; pick == nullptr && i < tracks.size(); ++i) {  // every word has to be in the artist or the title
-        if (HasAllWords(Normalize(tracks[i].artist + " " + tracks[i].title), words)) pick = &tracks[i];
-        else if (alternatives.size() < 6) alternatives.push_back(tracks[i].title + " - " + tracks[i].artist);
+    bool audius_answered = false;
+    if (audius_on && audius.Search(asked, mood, genre, &tracks) && !tracks.empty()) {
+        audius_answered = true;
+        if (const AudiusTrack* pick = Pick(tracks, artist, asked, false, &alternatives)) {
+            audius.PlayId(pick->id);
+            return Started("audius", pick->title, pick->artist);
+        }
     }
-    if (pick == nullptr) {
-        return Failed("No track in Audius matches that title and artist. Audius holds free music of independent artists: "
-                      "tell the user the song is not there and offer the alternatives or music by genre or mood.",
-                      alternatives);
+    if (bandcamp_on) {
+        std::string started = PlayFromBandcamp(artist, asked);
+        if (!started.empty()) return started;
+        if (!audius_on) return Failed("Nothing was found on Bandcamp or it did not answer");
     }
-    audius.PlayId(pick->id);
-    return Started("audius", pick->title, pick->artist);
+    if (!audius_answered) return Failed("Nothing was found in Audius or it did not answer");
+    return Failed("No track in Audius matches that title and artist. Audius holds free music of independent artists: "
+                  "tell the user the song is not there and offer the alternatives or music by genre or mood.",
+                  alternatives);
 }
 
 }  // namespace

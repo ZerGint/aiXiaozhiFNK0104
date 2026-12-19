@@ -21,6 +21,8 @@
 #include "media/media_resume.h"
 #include "settings.h"
 #include "media/radio_browser.h"
+#include "media/text_files.h"
+#include "notes/notes_service.h"
 #include "weather/weather_service.h"
 #include "music/music_service.h"
 
@@ -157,8 +159,6 @@ private:
             static int16_t last_y = 0;
             static bool was_pressed = false;
             static bool wake_only_gesture = false;
-            static bool wake_long_press_handled = false;
-            static TickType_t press_started_ticks = 0;
             static uint8_t confirm_count = 0;
             static uint16_t candidate_x = 0;
             static uint16_t candidate_y = 0;
@@ -185,23 +185,21 @@ private:
                 }
 
                 last_x = std::min<uint16_t>(raw_y, DISPLAY_WIDTH - 1);
-                last_y = DISPLAY_HEIGHT - 1 - std::min<uint16_t>(raw_x, DISPLAY_HEIGHT - 1);
+                // The panel reads its short side drawn in toward the middle: near the top edge a touch landed below
+                // the button, near the bottom edge above it. Spread it out from the middle by 10%.
+                {
+                    const int y = DISPLAY_HEIGHT - 1 - std::min<int>(raw_x, DISPLAY_HEIGHT - 1);
+                    const int middle = DISPLAY_HEIGHT / 2;
+                    last_y = static_cast<int16_t>(std::clamp(middle + (y - middle) * 11 / 10, 0, DISPLAY_HEIGHT - 1));
+                }
                 data->point.x = last_x;
                 data->point.y = last_y;
                 if (!was_pressed) {
                     was_pressed = true;
-                    press_started_ticks = xTaskGetTickCount();
-                    wake_long_press_handled = false;
                     auto* lcd = static_cast<LcdDisplay*>(self->GetDisplay());
                     wake_only_gesture = lcd && lcd->WakeDisplayFromTouch();
                 }
                 data->state = wake_only_gesture ? LV_INDEV_STATE_RELEASED : LV_INDEV_STATE_PRESSED;
-                if (wake_only_gesture && !wake_long_press_handled &&
-                    xTaskGetTickCount() - press_started_ticks >= pdMS_TO_TICKS(3000)) {
-                    wake_long_press_handled = true;
-                    Application::GetInstance().Schedule(
-                        [self]() { self->EnterWifiConfigMode(); });
-                }
             } else {
                 data->state = LV_INDEV_STATE_RELEASED;
                 data->point.x = last_x;
@@ -209,20 +207,11 @@ private:
                 if (was_pressed) {
                     was_pressed = false;
                     wake_only_gesture = false;
-                    wake_long_press_handled = false;
                 }
                 confirm_count = 0;
             }
         });
         lv_indev_set_user_data(indev, this);
-        lv_indev_set_long_press_time(indev, 3000);
-        lv_indev_add_event_cb(
-            indev,
-            [](lv_event_t* event) {
-                auto* self = static_cast<FreenoveFnk0104bBoard*>(lv_event_get_user_data(event));
-                Application::GetInstance().Schedule([self]() { self->EnterWifiConfigMode(); });
-            },
-            LV_EVENT_LONG_PRESSED, this);
         if (!touch_.StartPolling()) {
             ESP_LOGE(TAG, "Failed to start FT6336 polling task");
         }
@@ -260,7 +249,7 @@ private:
         io_cfg.cs_gpio_num = DISPLAY_CS_PIN;
         io_cfg.dc_gpio_num = DISPLAY_DC_PIN;
         io_cfg.spi_mode = DISPLAY_SPI_MODE;
-        io_cfg.pclk_hz = DISPLAY_SPI_SCLK_HZ;
+        io_cfg.pclk_hz = LcdDisplay::SelectBusClock(DISPLAY_SPI_SCLK_HZ);
         io_cfg.trans_queue_depth = 10;
         io_cfg.lcd_cmd_bits = 8;
         io_cfg.lcd_param_bits = 8;
@@ -303,6 +292,8 @@ private:
         // "Play at start": remembers the station / file, restores it after a restart.
         MediaResume::GetInstance().Start();
         WeatherService::GetInstance().RegisterMcpTools();
+        NotesService::GetInstance().RegisterMcpTools();
+        RegisterTextFileMcpTools();
         // Generated music (Settings > Screen > GEN, NVS display/gen_tab): when
         // it is off, no Music Bridge tools are registered and nothing talks to
         // the bridge; the code stays in the firmware.
@@ -340,7 +331,8 @@ public:
             // (Settings > Sound), with the built-in or the external amplifier.
             if (FnkExternalAmpSelected() || FnkExternalMicSelected()) {
                 static FnkExternalI2sAudioCodec external(codec_i2c_bus_, AUDIO_CODEC_I2C_NUM,
-                                                         FnkExternalAmpSelected(), FnkExternalMicSelected());
+                                                         FnkExternalAmpSelected(), FnkExternalMicSelected(),
+                                                         FnkExternalDacSelected());
                 es8311 = &external;
             } else {
                 static Es8311AudioCodec internal(codec_i2c_bus_, AUDIO_CODEC_I2C_NUM, AUDIO_INPUT_SAMPLE_RATE,
@@ -362,6 +354,18 @@ public:
     }
 
     Display* GetDisplay() override { return display_; }
+
+    // Idle Wi-Fi power save: MIN_MODEM instead of MAX_MODEM. With MAX_MODEM the
+    // idle MQTT link of these boards died silently, and a wake word then waited
+    // 10 s for the server before reconnecting. MIN_MODEM wakes at every DTIM.
+    // As in WifiBoard, a media stream keeps the Wi-Fi at full performance.
+    void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level == PowerSaveLevel::LOW_POWER) {
+            if (Board::IsMediaStreamingHeld()) return;
+            level = PowerSaveLevel::BALANCED;
+        }
+        WifiBoard::SetPowerSaveLevel(level);
+    }
 
     Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);

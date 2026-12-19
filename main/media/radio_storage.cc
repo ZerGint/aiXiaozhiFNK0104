@@ -5,6 +5,7 @@
 
 #include "storage_manager.h"
 #include "radio_binary_io.h"
+#include "manual_radio.h"
 
 #include <esp_log.h>
 #include <cJSON.h>
@@ -300,6 +301,7 @@ bool RadioStorage::SaveFavorites(const std::vector<RadioStationInfo>& favorites,
     std::lock_guard<std::mutex> lock(mutex_); if(favorites.size()>RadioBinaryCodec::kMaxRecords){err_msg="Favorites capacity reached";return false;} RadioBinaryIO::FavoritesWriter writer("/sdcard/radio_favorites.tmp",favorites.size()); if(!writer.Begin()){err_msg="Failed to save favorites";return false;} for(const auto& station:favorites)if(!writer.Write(station.stationuuid)){err_msg="Failed to save favorites";return false;} if(!writer.Finish()||!RadioBinaryIO::ReplaceTarget("/sdcard/radio_favorites.tmp","/sdcard/radio_favorites.dat")){err_msg="Failed to save favorites";return false;} return true;
 }
 bool RadioStorage::ContainsFavoriteUuid(const std::string& uuid) {
+    if (ManualRadio::IsManualId(uuid)) return ManualRadio::GetInstance().IsFavorite(uuid);  // its own file
     std::lock_guard<std::mutex> lock(mutex_);
     if (uuid.empty()) return false;
     struct stat st; if (stat("/sdcard/radio_favorites.dat", &st) != 0) return false;
@@ -310,6 +312,19 @@ bool RadioStorage::ContainsFavoriteUuid(const std::string& uuid) {
 }
 
 std::string RadioStorage::AddFavoriteUuid(const std::string& uuid) {
+    std::string result = AddFavoriteToFile(uuid);
+    if (result == "Station added to favorites") ++favorites_revision_;
+    return result;
+}
+
+std::string RadioStorage::RemoveFavoriteUuid(const std::string& uuid) {
+    std::string result = RemoveFavoriteFromFile(uuid);
+    if (result == "Station removed from favorites") ++favorites_revision_;
+    return result;
+}
+
+std::string RadioStorage::AddFavoriteToFile(const std::string& uuid) {
+    if (ManualRadio::IsManualId(uuid)) return ManualRadio::GetInstance().AddFavorite(uuid);
     std::lock_guard<std::mutex> lock(mutex_);
     if (uuid.empty() || uuid.size() > RadioBinaryCodec::kMaxUuidLength) return "Station UUID is required";
     struct stat st; const bool exists = stat("/sdcard/radio_favorites.dat", &st) == 0; uint32_t count = 0;
@@ -321,7 +336,8 @@ std::string RadioStorage::AddFavoriteUuid(const std::string& uuid) {
     return "Station added to favorites";
 }
 
-std::string RadioStorage::RemoveFavoriteUuid(const std::string& uuid) {
+std::string RadioStorage::RemoveFavoriteFromFile(const std::string& uuid) {
+    if (ManualRadio::IsManualId(uuid)) return ManualRadio::GetInstance().RemoveFavorite(uuid);
     std::lock_guard<std::mutex> lock(mutex_);
     if (uuid.empty()) return "Favorite station UUID is required";
     struct stat st; if(stat("/sdcard/radio_favorites.dat",&st)!=0)return "Favorite station not found";
@@ -356,8 +372,30 @@ std::string RadioStorage::ListFavorites() {
 }
 
 bool RadioStorage::GetFavorites(std::vector<RadioStationInfo>& favorites) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    favorites.clear(); struct stat st; if(stat("/sdcard/radio_favorites.dat",&st)!=0)return true; RadioBinaryIO::FavoritesReader reader("/sdcard/radio_favorites.dat"); uint32_t count=0; if(!reader.Open(count))return false; for(uint32_t i=0;i<count;++i){std::string uuid;if(!reader.ReadNext(uuid))return false; RadioStationInfo station; station.stationuuid=uuid; favorites.push_back(std::move(station));} return reader.Finish();
+    // the favorites of the user's own stations are in their own file; the list is the two of them together
+    const std::vector<std::string> manual = ManualRadio::GetInstance().Favorites();
+    bool ok = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        favorites.clear(); struct stat st;
+        if (stat("/sdcard/radio_favorites.dat", &st) == 0) {
+            RadioBinaryIO::FavoritesReader reader("/sdcard/radio_favorites.dat"); uint32_t count = 0;
+            if (!reader.Open(count)) ok = false;
+            else {
+                for (uint32_t i = 0; ok && i < count; ++i) {
+                    std::string uuid;
+                    if (!reader.ReadNext(uuid)) { ok = false; break; }
+                    RadioStationInfo station; station.stationuuid = uuid; favorites.push_back(std::move(station));
+                }
+                if (ok) ok = reader.Finish();
+            }
+        }
+    }
+    for (const auto& id : manual) {
+        RadioStationInfo station; station.stationuuid = id;
+        favorites.push_back(std::move(station));
+    }
+    return ok;
 }
 
 // Catalog implementation
@@ -422,8 +460,10 @@ bool RadioStorage::GetCatalog(std::vector<RadioStationInfo>& stations) {
 uint64_t RadioStorage::GetFavoritesStamp() {
     std::lock_guard<std::mutex> lock(mutex_);
     struct stat st;
-    if (stat("/sdcard/radio_favorites.dat", &st) != 0) return 0;
-    return (static_cast<uint64_t>(st.st_size) << 40) ^ static_cast<uint64_t>(st.st_mtime);
+    // a change of the manual stations or of their favorites changes the stamp too
+    const uint64_t manual = static_cast<uint64_t>(ManualRadio::GetInstance().Generation()) * 0x9E3779B97F4A7C15ULL;
+    if (stat("/sdcard/radio_favorites.dat", &st) != 0) return manual;
+    return ((static_cast<uint64_t>(st.st_size) << 40) ^ static_cast<uint64_t>(st.st_mtime)) ^ manual;
 }
 
 uint32_t RadioStorage::GetCatalogGeneration() {
@@ -481,11 +521,40 @@ bool RadioStorage::AddOrUpdateCatalogStations(const std::vector<RadioStationInfo
     return true;
 }
 
+// The user's own stations whose name has every word of the query come first (a voice request "play <my station>").
 std::vector<RadioStationInfo> RadioStorage::SearchCatalog(const std::string& query,
                                                           const std::string& countrycode,
                                                           const std::string& language,
                                                           const std::string& tag,
                                                           int limit) {
+    std::vector<RadioStationInfo> results;
+    const auto tokens = TokenizeQuery(query);
+    if (!tokens.empty() && countrycode.empty() && language.empty() && tag.empty()) {
+        std::vector<ManualStation> manual;
+        ManualRadio::GetInstance().List(manual);
+        for (const auto& station : manual) {
+            const bool all = std::all_of(tokens.begin(), tokens.end(), [&](const std::string& token) {
+                return ContainsInsensitiveNoAlloc(station.name, token);
+            });
+            RadioStationInfo info;
+            if (all && ManualRadio::GetInstance().GetInfo(station.id, info)) results.push_back(std::move(info));
+        }
+    }
+    const int wanted = std::clamp(limit, 1, 20);
+    if (static_cast<int>(results.size()) >= wanted) {
+        results.resize(static_cast<size_t>(wanted));
+        return results;
+    }
+    for (auto& station : SearchCatalogOnly(query, countrycode, language, tag, wanted - static_cast<int>(results.size())))
+        results.push_back(std::move(station));
+    return results;
+}
+
+std::vector<RadioStationInfo> RadioStorage::SearchCatalogOnly(const std::string& query,
+                                                              const std::string& countrycode,
+                                                              const std::string& language,
+                                                              const std::string& tag,
+                                                              int limit) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string err_msg;
     if (!EnsureCatalogCacheLocked(err_msg) || catalog_cache_.empty()) return {};
@@ -600,6 +669,7 @@ std::vector<std::string> TokenizeQuery(const std::string& query) {
 bool RadioStorage::GetCatalogStationByUuid(const std::string& station_uuid,
                                             RadioStationInfo& station) {
     if (station_uuid.empty()) return false;
+    if (ManualRadio::IsManualId(station_uuid)) return ManualRadio::GetInstance().GetInfo(station_uuid, station);
     std::lock_guard<std::mutex> lock(mutex_);
     std::string err_msg;
     if (!EnsureCatalogCacheLocked(err_msg)) return false;

@@ -1,0 +1,6 @@
+# esp-sr 2.6 links the NSNet3 noise suppression even when it is off; its tables
+# (18 KB of .bss) go to PSRAM, the internal RAM is short on the FNK boards.
+[mapping:fnk_nsnet3]
+archive: libnsnet3.a
+entries:
+    * (extram_bss)

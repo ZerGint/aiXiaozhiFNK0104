@@ -6,6 +6,7 @@
 #include "home_assistant.h"
 #endif
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+#include "notes/notes_service.h"
 #include "weather/weather_service.h"
 #endif
 #include "audio_codec.h"
@@ -17,6 +18,7 @@
 #include "media/media_audio_output.h"
 #include "media/media_player.h"
 #include "media/internet_radio_player.h"
+#include "media/text_files.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
 #include "system_info.h"
@@ -314,6 +316,9 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
             audio_service_.MaybeLogSpeechDiagnostics();
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+            NotesService::GetInstance().Tick();
+#endif
 
             // An assistant media request waits for its spoken answer. If the
             // server never starts speaking, or stops sending speech without the
@@ -336,6 +341,21 @@ void Application::Run() {
                         StopVoiceInteractionForMedia();
                     }
                 }
+            }
+
+            // Safety net: in Idle the wake word must be listening. A path that
+            // left it off made the device deaf until a restart; turn it back on.
+            if (GetDeviceState() == kDeviceStateIdle && !audio_service_.IsWakeWordRunning() &&
+                !audio_service_.IsAudioProcessorRunning()) {
+                if (++wake_word_off_seconds_ >= 3 && !wake_word_restore_failed_) {
+                    audio_service_.EnableWakeWordDetection(true);
+                    wake_word_restore_failed_ = !audio_service_.IsWakeWordRunning();
+                    ESP_LOGW(TAG, "WAKE_WORD_RESTORE idle, microphone not read for %d s: %s",
+                             wake_word_off_seconds_, wake_word_restore_failed_ ? "failed" : "listening again");
+                    wake_word_off_seconds_ = 0;
+                }
+            } else {
+                wake_word_off_seconds_ = 0;
             }
 
             // Print debug info every 10 seconds
@@ -728,6 +748,9 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+                    TextFilesOnSpoken(text->valuestring);
+#endif
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
@@ -744,6 +767,7 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+                TextFilesOnUserSpoke();
                 Schedule([display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
@@ -1105,6 +1129,10 @@ void Application::HandleWakeWordDetectedEvent() {
     }
     MusicService::GetInstance().BeginVoiceConversation();
     if (!protocol_) {
+        // The detection stopped the wake word engine. Without a protocol there
+        // is nothing to start, but the microphone must keep listening.
+        ESP_LOGW(TAG, "Wake word detected without a protocol (state: %d)", (int)GetDeviceState());
+        audio_service_.EnableWakeWordDetection(true);
         return;
     }
 

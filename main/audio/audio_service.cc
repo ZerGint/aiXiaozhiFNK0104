@@ -10,6 +10,9 @@
 #include "audio_manager.h"
 #include "media/internet_radio_player.h"
 #include "media/sd_music_player.h"
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+#include "media/spectrum_analyzer.h"
+#endif
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -577,6 +580,7 @@ void AudioService::AudioInputTask() {
 
 void AudioService::AudioOutputTask() {
     bool radio_started = false;
+    bool radio_rebuffering = false;
     bool speech_starved = false;
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -658,8 +662,13 @@ void AudioService::AudioOutputTask() {
                 }
             }
             if (has_radio && radio_duration_ms < RADIO_PREBUFFER_MS) {
-                if (radio_started) {
+                // This stream has played already: the network fell behind and
+                // the listener hears a pause until the buffer fills again.
+                if (!radio_rebuffering && radio_prebuffer_ready_generation_ != 0 &&
+                    radio_prebuffer_ready_generation_ == media_generation_) {
+                    radio_rebuffering = true;
                     InternetRadioPlayer::GetInstance().RecordUnderrun();
+                    ESP_LOGW(TAG, "[RADIO_UNDERRUN] the buffer ran empty, filling it again");
                 }
                 static int64_t last_prebuffer_log_us = 0;
                 uint64_t now_prebuffer_us = esp_timer_get_time();
@@ -676,6 +685,7 @@ void AudioService::AudioOutputTask() {
             }
             if (has_radio) {
                 radio_started = true;
+                radio_rebuffering = false;
                 last_radio_write_end_us_ = 0;
             }
         }
@@ -750,6 +760,21 @@ void AudioService::AudioOutputTask() {
 
         codec_->SetOutputSource(task->output_source, task->stream_start);
 
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+        // The player's equalizer and the dancing face follow the sound being
+        // played, not the one entering the queue (seconds ahead on the radio).
+        // Returns at once unless one of them is on screen; never waits.
+        if (task->is_music) {
+            auto& spectrum = SpectrumAnalyzer::GetInstance();
+            const uint32_t rate = static_cast<uint32_t>(codec_->output_sample_rate());
+            if (task->channels == 2) {
+                spectrum.FeedStereo(task->GetPcmData(), task->GetPcmSize() / 2, rate);
+            } else {
+                spectrum.Feed(task->GetPcmData(), task->GetPcmSize(), rate);
+            }
+        }
+#endif
+
         if (task->output_source == AudioOutputSource::kAiSpeech) {
             uint64_t sum_abs = 0;
             const int16_t* pcm = task->GetPcmData();
@@ -795,7 +820,11 @@ void AudioService::AudioOutputTask() {
             }
 
             uint64_t write_start_us = esp_timer_get_time();
-            codec_->OutputData(task->GetPcmData(), task->GetPcmSize());
+            if (task->channels == 2) {
+                codec_->OutputStereoData(task->GetPcmData(), task->GetPcmSize() / 2);
+            } else {
+                codec_->OutputData(task->GetPcmData(), task->GetPcmSize());
+            }
             uint64_t write_end_us = esp_timer_get_time();
 
             uint32_t write_dur_ms = static_cast<uint32_t>((write_end_us - write_start_us) / 1000);
@@ -803,7 +832,9 @@ void AudioService::AudioOutputTask() {
             last_radio_duration_ms_ = task->duration_ms;
 
             static int64_t last_output_log_us = 0;
-            if (now_us - last_output_log_us >= 500000) {
+            // Rare: the line takes about 10 ms of the serial port, and this
+            // task has the next sound to write.
+            if (now_us - last_output_log_us >= 10000000) {
                 last_output_log_us = now_us;
                 size_t playback_queue_size = 0;
                 {
@@ -817,7 +848,11 @@ void AudioService::AudioOutputTask() {
                     (unsigned)task->duration_ms, (unsigned)write_dur_ms, (unsigned)wait_in_q_ms);
             }
         } else {
-            codec_->OutputData(task->GetPcmData(), task->GetPcmSize());
+            if (task->channels == 2) {
+                codec_->OutputStereoData(task->GetPcmData(), task->GetPcmSize() / 2);
+            } else {
+                codec_->OutputData(task->GetPcmData(), task->GetPcmSize());
+            }
         }
 
         /* Update the last output time */
@@ -1285,9 +1320,15 @@ bool AudioService::WaitForMediaDrained(std::chrono::milliseconds timeout) {
 
 bool AudioService::PushPlaybackTask(std::vector<int16_t>&& pcm, bool is_music, bool is_radio,
                                     uint32_t duration_ms, bool stream_start,
-                                    uint32_t expected_generation) {
-    if (pcm.empty() || pcm.size() > MAX_AUDIO_TASK_PCM_SAMPLES || codec_ == nullptr) {
-        if (pcm.size() > MAX_AUDIO_TASK_PCM_SAMPLES) {
+                                    uint32_t expected_generation, uint8_t channels) {
+    if (channels != 1 && (channels != 2 || codec_ == nullptr || !codec_->stereo_media_output() ||
+                          (pcm.size() & 1U) != 0)) {
+        ESP_LOGW(TAG, "PushPlaybackTask dropped PCM with channels=%u", static_cast<unsigned>(channels));
+        return false;
+    }
+    const size_t max_samples = static_cast<size_t>(MAX_AUDIO_TASK_PCM_SAMPLES) * channels;
+    if (pcm.empty() || pcm.size() > max_samples || codec_ == nullptr) {
+        if (pcm.size() > max_samples) {
             ESP_LOGW(TAG, "PushPlaybackTask dropped oversized PCM samples=%u",
                      static_cast<unsigned>(pcm.size()));
         }
@@ -1323,15 +1364,19 @@ bool AudioService::PushPlaybackTask(std::vector<int16_t>&& pcm, bool is_music, b
                      is_radio ? "radio" : "sd");
             return false;
         }
-        const size_t max_queue_size = is_radio ? 90 : 4;
+        // A frame is about 23 ms: the queue holds the buffer capacity (a deeper one for an HLS station) with a margin.
+        const uint32_t radio_capacity_ms = radio_capacity_ms_.load();
+        const size_t max_queue_size =
+            is_radio ? std::min<size_t>(std::max<size_t>(90, radio_capacity_ms / 20 + 8), kAudioTaskRegistryCapacity - 48) : 4;
         const bool queue_has_capacity = audio_playback_queue_.size() < max_queue_size;
         const bool radio_has_capacity = !is_radio || RADIO_PREBUFFER_MS == 0 ||
-                                        radio_buffered_duration_ms_ < RADIO_PREBUFFER_MS;
+                                        radio_buffered_duration_ms_ < radio_capacity_ms;
         if (queue_has_capacity && radio_has_capacity) {
             auto task = std::make_unique<AudioTask>();
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->is_music = is_music;
             task->is_radio = is_radio;
+            task->channels = channels;
             task->output_source = is_music ? AudioOutputSource::kMedia : AudioOutputSource::kSystem;
             task->stream_start = stream_start;
             task->lifecycle_generation = playback_generation_;
@@ -1767,6 +1812,11 @@ bool AudioService::InitializeAudioEngine() {
 uint32_t AudioService::GetRadioBufferedMs() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return radio_buffered_duration_ms_;
+}
+
+void AudioService::SetRadioBufferCapacityMs(uint32_t ms) {
+    if (ms == 0) ms = MAX_RADIO_BUFFERED_MS;
+    radio_capacity_ms_.store(ms > RADIO_PREBUFFER_MS ? ms : RADIO_PREBUFFER_MS);
 }
 
 bool AudioService::IsRadioPrebufferReady(uint32_t expected_generation) {

@@ -1200,10 +1200,10 @@ bool MediaPlayer::MoveParkedRadioStation(int delta) {
         }
     }
 #if CONFIG_FNK_AUDIUS_MUSIC
-    if (AudiusMusic::IsAudiusTrack(current)) {
-        // The neighbour in the Audius queue; while its next list loads, the parked track stays.
+    if (AudiusMusic* queue = AudiusMusic::ForTrack(current)) {
+        // The neighbour in the Audius (or Bandcamp) queue; while its next list loads, the parked track stays.
         RadioStationInfo neighbour;
-        if (!AudiusMusic::GetInstance().Neighbour(delta, SourceSequence(), &neighbour)) return true;
+        if (!queue->Neighbour(delta, SourceSequence(), &neighbour)) return true;
         if (voice_parked) {
             std::lock_guard<std::mutex> lock(voice_mutex_);
             radio_station_for_voice_ = neighbour;
@@ -1253,8 +1253,8 @@ void MediaPlayer::NextNow() {
     sd_paused_for_voice_ = false;
     if (InternetRadioPlayer::GetInstance().IsActive()) {
 #if CONFIG_FNK_AUDIUS_MUSIC
-        if (AudiusMusic::IsAudiusTrack(InternetRadioPlayer::GetInstance().GetCurrentStation())) {
-            AudiusMusic::GetInstance().Skip(1);
+        if (AudiusMusic* queue = AudiusMusic::ForTrack(InternetRadioPlayer::GetInstance().GetCurrentStation())) {
+            queue->Skip(1);
             return;
         }
 #endif
@@ -1289,8 +1289,8 @@ void MediaPlayer::PrevNow() {
     sd_paused_for_voice_ = false;
     if (InternetRadioPlayer::GetInstance().IsActive()) {
 #if CONFIG_FNK_AUDIUS_MUSIC
-        if (AudiusMusic::IsAudiusTrack(InternetRadioPlayer::GetInstance().GetCurrentStation())) {
-            AudiusMusic::GetInstance().Skip(-1);
+        if (AudiusMusic* queue = AudiusMusic::ForTrack(InternetRadioPlayer::GetInstance().GetCurrentStation())) {
+            queue->Skip(-1);
             return;
         }
 #endif

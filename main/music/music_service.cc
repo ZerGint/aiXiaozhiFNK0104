@@ -1537,64 +1537,40 @@ void MusicService::RegisterMcpTools() {
             return result;
         });
 
-    PropertyList search_library_properties({Property("query", kPropertyTypeString, std::string(""))});
+    PropertyList library_properties({
+        Property("action", kPropertyTypeString),
+        Property("library", kPropertyTypeString, std::string("generated")),
+        Property("query", kPropertyTypeString, std::string("")),
+        Property("track_id", kPropertyTypeString, std::string("")),
+    });
     mcp.AddBackgroundTool(
-        "music.search_library",
-        "Search the Music Bridge generated library on the computer for tracks previously created by a provider. Use this for an older generated track by title or filename. This is separate from the user music library and the device SD index; return matching track_id values and ask which one to download if there are multiple matches.",
-        search_library_properties,
+        "music.library",
+        "The two music libraries of the Music Bridge on the computer. library=generated: tracks previously created by a provider; a download goes to /sdcard/generated_music. library=user: MP3 files placed by the user in the data/music_library folder; a download goes to /sdcard/music for the regular player. Both are separate from the device SD index. action=search: find tracks by title or filename in query; return matching track_id values and ask which one to download if there are multiple matches. action=download: download one track by its track_id; search first when the user names a track without it. A download starts in the background with a progress dialog, returns immediately, and ends the voice turn; do not poll or call another music tool in the same turn.",
+        library_properties,
         [this](const PropertyList& properties) -> ReturnValue {
             if (IsGenerationFollowupBlocked()) return ErrorResult("wait_for_next_user_request");
+            const std::string action = properties["action"].value<std::string>();
+            const std::string library = properties["library"].value<std::string>();
+            if (library != "generated" && library != "user") return ErrorResult("library_must_be_generated_or_user");
+            const bool user = library == "user";
             std::string error;
-            const std::string output = SearchBridgeLibrary(properties["query"].value<std::string>(), error);
-            if (output.empty()) return ErrorResult(error.empty() ? "library_search_failed" : error);
-            return output;
-        });
-
-    PropertyList download_library_properties({Property("track_id", kPropertyTypeString)});
-    mcp.AddBackgroundTool(
-        "music.download_library",
-        "Download one existing generated track from the Music Bridge generated library to /sdcard/generated_music. Call music.search_library first when the user names a track but does not provide its track_id. This starts the same background transaction and progress dialog as a generated-track download, returns immediately, and ends the voice turn; do not poll or call another music tool in the same turn.",
-        download_library_properties,
-        [this](const PropertyList& properties) -> ReturnValue {
-            if (IsGenerationFollowupBlocked()) return ErrorResult("wait_for_next_user_request");
-            std::string error;
-            if (!RequestLibraryDownload(properties["track_id"].value<std::string>(), false, error)) return ErrorResult(error);
+            if (action == "search") {
+                const std::string query = properties["query"].value<std::string>();
+                const std::string output = user ? SearchUserBridgeLibrary(query, error) : SearchBridgeLibrary(query, error);
+                if (output.empty())
+                    return ErrorResult(!error.empty() ? error : user ? "user_library_search_failed" : "library_search_failed");
+                return output;
+            }
+            if (action != "download") return ErrorResult("action_must_be_search_or_download");
+            const std::string track_id = properties["track_id"].value<std::string>();
+            if (!RequestLibraryDownload(track_id, user, error)) return ErrorResult(error);
             cJSON* result = cJSON_CreateObject();
             cJSON_AddBoolToObject(result, "accepted", true);
             cJSON_AddStringToObject(result, "status", "download_queued");
-            cJSON_AddStringToObject(result, "track_id", properties["track_id"].value<std::string>().c_str());
-            cJSON_AddStringToObject(result, "message", "Library download started in the background.");
-            return result;
-        });
-
-    PropertyList search_user_library_properties({Property("query", kPropertyTypeString, std::string(""))});
-    mcp.AddBackgroundTool(
-        "music.search_user_library",
-        "Search MP3 files placed by the user in the Music Bridge data/music_library folder. This is separate from the generated library. Return matching track_id values; user-library tracks are ordinary music and will be copied to /sdcard/music for the regular player.",
-        search_user_library_properties,
-        [this](const PropertyList& properties) -> ReturnValue {
-            if (IsGenerationFollowupBlocked()) return ErrorResult("wait_for_next_user_request");
-            std::string error;
-            const std::string output = SearchUserBridgeLibrary(properties["query"].value<std::string>(), error);
-            if (output.empty()) return ErrorResult(error.empty() ? "user_library_search_failed" : error);
-            return output;
-        });
-
-    PropertyList download_user_library_properties({Property("track_id", kPropertyTypeString)});
-    mcp.AddBackgroundTool(
-        "music.download_user_library",
-        "Download one MP3 from the Music Bridge user music library to /sdcard/music, where it becomes available to the ordinary player. Call music.search_user_library first when the user gives a title without track_id. This starts the background download, returns immediately, and ends the voice turn; do not poll or call another music tool in the same turn.",
-        download_user_library_properties,
-        [this](const PropertyList& properties) -> ReturnValue {
-            if (IsGenerationFollowupBlocked()) return ErrorResult("wait_for_next_user_request");
-            std::string error;
-            if (!RequestLibraryDownload(properties["track_id"].value<std::string>(), true, error)) return ErrorResult(error);
-            cJSON* result = cJSON_CreateObject();
-            cJSON_AddBoolToObject(result, "accepted", true);
-            cJSON_AddStringToObject(result, "status", "download_queued");
-            cJSON_AddStringToObject(result, "track_id", properties["track_id"].value<std::string>().c_str());
-            cJSON_AddStringToObject(result, "destination", "/sdcard/music");
-            cJSON_AddStringToObject(result, "message", "User music download started in the background.");
+            cJSON_AddStringToObject(result, "track_id", track_id.c_str());
+            if (user) cJSON_AddStringToObject(result, "destination", "/sdcard/music");
+            cJSON_AddStringToObject(result, "message", user ? "User music download started in the background."
+                                                            : "Library download started in the background.");
             return result;
         });
 

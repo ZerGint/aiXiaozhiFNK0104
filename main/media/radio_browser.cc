@@ -7,6 +7,7 @@
 #include "sd_music_player.h"
 #include "mcp_server.h"
 #include "radio_storage.h"
+#include "manual_radio.h"
 #include "settings.h"
 #include "radio_memory_diag.h"
 #include "radio_json_framer.h"
@@ -508,6 +509,14 @@ std::string RadioBrowser::AddFavoriteStation(const std::string& station_uuid) {
     return RadioStorage::GetInstance().AddFavoriteUuid(station_uuid);
 }
 bool RadioBrowser::MoveSelectedStation(int delta) {
+    // a manual station moves among the manual ones, a catalog station among the catalog ones
+    const std::string selected_id = GetSelectedStationUuid();
+    if (ManualRadio::IsManualId(selected_id)) {
+        ManualStation next;
+        if (!ManualRadio::GetInstance().Adjacent(selected_id, delta, next)) return false;
+        SetSelectedStationUuid(next.id);
+        return true;
+    }
     std::vector<RadioStationInfo> stations;
     if (!RadioStorage::GetInstance().GetCatalog(stations) || stations.empty()) return false;
     const std::string selected = GetSelectedStationUuid();
@@ -521,6 +530,11 @@ bool RadioBrowser::MoveSelectedStation(int delta) {
 bool RadioBrowser::GetAdjacentCatalogStation(const std::string& station_uuid, int delta,
                                              RadioStationInfo& station) const {
     if (station_uuid.empty()) return false;
+    if (ManualRadio::IsManualId(station_uuid)) {
+        ManualStation next;
+        return ManualRadio::GetInstance().Adjacent(station_uuid, delta, next) &&
+               ManualRadio::GetInstance().GetInfo(next.id, station);
+    }
     std::vector<RadioStationInfo> stations;
     if (!RadioStorage::GetInstance().GetCatalog(stations) || stations.empty()) return false;
     for (size_t i = 0; i < stations.size(); ++i) {
@@ -770,14 +784,6 @@ void RadioBrowser::RegisterMcpTools() {
            const std::string title = properties.HasProperty("title") ? properties["title"].value<std::string>() : "";
            const std::string stationuuid = properties.HasProperty("stationuuid") ? properties["stationuuid"].value<std::string>() : "";
            return PlayStation(url, title, stationuuid);
-        });
-    McpServer::GetInstance().AddTool(
-        "radio.stop",
-        "Stop the currently playing internet radio station.",
-        PropertyList(),
-        [](const PropertyList&) -> ReturnValue {
-           MediaPlayer::GetInstance().Stop();
-           return "Internet radio stopped";
         });
     McpServer::GetInstance().AddBackgroundTool(
         "media.play_sd",

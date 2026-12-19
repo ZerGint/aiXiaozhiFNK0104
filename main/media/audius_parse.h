@@ -6,9 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
-// One track of an Audius list answer.
+// One track of an online list (Audius; Bandcamp keeps the address of the track page in `id`).
 struct AudiusTrack {
     std::string id, title, artist, cover_url;
     uint32_t duration_s = 0;
@@ -21,5 +22,14 @@ struct AudiusTrack {
 // `tracks` receives the tracks that may be streamed (free, public and present), `raw_count` the number of results the
 // answer held; `offset` is the place of the first of them. False: not a list answer.
 bool ParseAudiusTracks(const char* text, size_t size, int offset, std::vector<AudiusTrack>* tracks, int* raw_count);
+
+// Lower case (Latin and Russian letters, "ё" as "е"), punctuation as single spaces: the form names are compared in.
+std::string NormalizeMusicName(std::string_view text);
+
+// The words of a name, in that form.
+std::vector<std::string> MusicNameWords(const std::string& text);
+
+// Every word is somewhere in `name` (already in that form).
+bool HasAllMusicWords(const std::string& name, const std::vector<std::string>& words);
 
 #endif

@@ -51,6 +51,8 @@
 #define SPEECH_PREBUFFER_TASKS 3
 #define SPEECH_PREBUFFER_MAX_MS 120
 #define RADIO_PREBUFFER_MS 1800
+// How much radio audio may be buffered ahead (the playback starts at RADIO_PREBUFFER_MS and goes on filling up to this)
+#define MAX_RADIO_BUFFERED_MS 4000
 #define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
@@ -147,6 +149,8 @@ struct AudioTask {
     bool pcm_in_psram = false;
     bool is_music = false;
     bool is_radio = false;
+    // 2: interleaved stereo media for an output with stereo_media_output().
+    uint8_t channels = 1;
     AudioOutputSource output_source = AudioOutputSource::kAiSpeech;
     bool stream_start = false;
     uint32_t duration_ms = 0;
@@ -217,7 +221,8 @@ public:
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     bool PushPlaybackTask(std::vector<int16_t>&& pcm, bool is_music = false,
                           bool is_radio = false, uint32_t duration_ms = 0,
-                          bool stream_start = false, uint32_t expected_generation = 0);
+                          bool stream_start = false, uint32_t expected_generation = 0,
+                          uint8_t channels = 1);
     uint32_t GetPlaybackGeneration();
     // Generation used by local/radio media producers. It advances on a full
     // decoder reset and on DiscardMediaPlayback(), but not when only speech or
@@ -229,6 +234,11 @@ public:
     // Waits until no media PCM is queued or being written to the codec.
     bool WaitForMediaDrained(std::chrono::milliseconds timeout);
     uint32_t GetRadioBufferedMs();
+    // How much radio audio may be buffered ahead. The playback starts at RADIO_PREBUFFER_MS and the buffer goes on
+    // filling up to this (MAX_RADIO_BUFFERED_MS by default, 0 means the default). An HLS station fetches its next
+    // segment in 1-2 s and asks for more.
+    void SetRadioBufferCapacityMs(uint32_t ms);
+    uint32_t GetRadioBufferCapacityMs() const { return radio_capacity_ms_.load(); }
     // Microphone activity meter (raw codec input, before AEC/NS/AGC). Returns
     // the peak level in dBFS (-90..0) since the previous call and clears it;
     // returns false when no input frame was read during the last second.
@@ -266,7 +276,9 @@ private:
         const AudioTask* pointer = nullptr;
         uint64_t task_id = 0;
     };
-    static constexpr size_t kAudioTaskRegistryCapacity = 128;
+    // Every queued frame of a radio buffer is a task (about 21-26 ms each): 5 s of HLS is about 240 of them, with the
+    // speech and system sounds on top.
+    static constexpr size_t kAudioTaskRegistryCapacity = 320;
 
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
@@ -308,6 +320,7 @@ private:
     std::array<AudioTaskRegistryEntry, kAudioTaskRegistryCapacity> audio_task_registry_{};
     std::atomic<uint64_t> next_audio_task_id_{1};
     uint32_t radio_buffered_duration_ms_ = 0;
+    std::atomic<uint32_t> radio_capacity_ms_{MAX_RADIO_BUFFERED_MS};
     uint32_t radio_prebuffer_ready_generation_ = 0;
     uint64_t last_radio_write_end_us_ = 0;
     uint32_t last_radio_duration_ms_ = 0;

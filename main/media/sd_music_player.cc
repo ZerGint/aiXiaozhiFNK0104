@@ -5,6 +5,7 @@
 #include "audio_codec.h"
 #include "audio_manager.h"
 #include "board.h"
+#include "media/flac_file.h"
 #include "media/media_audio_output.h"
 #include "storage_manager.h"
 #include "music/generated_music_storage.h"
@@ -31,6 +32,31 @@ namespace {
 constexpr char kGeneratedMusicIndex[] = "/sdcard/generated_music/library.dat";
 constexpr char kGeneratedMusicIndexTmp[] = "/sdcard/generated_music/library.tmp";
 constexpr size_t kMaxDecodedFrameBytes = 256 * 1024;
+// FLAC frames are several times longer than MP3 ones: they go to the output
+// in pieces of the MP3 frame size.
+constexpr size_t kFlacPushFrames = 1152;
+
+bool HasExtension(const char* name, size_t length, const char* ext) {
+    const size_t ext_length = std::strlen(ext);
+    return length > ext_length && strcasecmp(name + length - ext_length, ext) == 0;
+}
+
+// What the output path can play: up to 48 kHz, one or two channels.
+bool FlacPlayable(const flac::Layout& f) {
+    return f.sample_rate >= 8000 && f.sample_rate <= 48000 && f.channels <= 2 &&
+           (f.bits == 16 || f.bits == 24) &&
+           static_cast<size_t>(f.max_block) * f.channels * (f.bits / 8) <= kMaxDecodedFrameBytes;
+}
+
+// Packed little-endian 24-bit samples to 16 bits, in place.
+size_t Pcm24To16(uint8_t* pcm, size_t bytes) {
+    const size_t samples = bytes / 3;
+    for (size_t i = 0; i < samples; ++i) {
+        pcm[i * 2] = pcm[i * 3 + 1];
+        pcm[i * 2 + 1] = pcm[i * 3 + 2];
+    }
+    return samples;
+}
 
 // Length and seek table of an MP3 file, from the first frame: the Xing/Info
 // or VBRI header of a VBR file, else the CBR bitrate. No full-file scan.
@@ -189,7 +215,7 @@ SdMusicPlayer::SdMusicPlayer() {}
 
 SdMusicPlayer::~SdMusicPlayer() { Stop(); }
 
-void SdMusicPlayer::ScanDirectory(const char* directory, PlaylistSource source, bool include_wav) {
+void SdMusicPlayer::ScanDirectory(const char* directory, PlaylistSource source, bool include_lossless) {
     // Read the directory straight into PSRAM strings: no intermediate list of
     // every name on the internal heap, and no log line per track.
     TrackList tracks;
@@ -202,11 +228,10 @@ void SdMusicPlayer::ScanDirectory(const char* directory, PlaylistSource source, 
                 if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
                 ++entries;
                 const size_t length = std::strlen(name);
-                if (length < 4) continue;
-                const char* ext = name + length - 4;
-                const bool is_mp3 = strcasecmp(ext, ".mp3") == 0;
-                const bool is_wav = strcasecmp(ext, ".wav") == 0;
-                if (!is_mp3 && !(include_wav && is_wav)) continue;
+                if (!HasExtension(name, length, ".mp3") &&
+                    !(include_lossless &&
+                      (HasExtension(name, length, ".wav") || HasExtension(name, length, ".flac"))))
+                    continue;
                 TrackPath full_path;
                 full_path.reserve(prefix + length);
                 full_path.append(directory).append("/").append(name, length);
@@ -737,25 +762,42 @@ void SdMusicPlayer::PlayerLoop() {
         }
         LogMusicRuntime("AFTER_FILE_OPEN");
 
-        std::string lower_path = filepath;
-        for (auto& c : lower_path)
-            c = tolower((unsigned char)c);
-        bool is_mp3 = (lower_path.rfind(".mp3") != std::string::npos);
+        const bool is_flac = HasExtension(filepath.c_str(), filepath.size(), ".flac");
+        const bool is_mp3 = HasExtension(filepath.c_str(), filepath.size(), ".mp3");
+        flac::Layout flac_layout;
+        if (is_flac) {
+            const bool known = flac::Probe(f, flac_layout);
+            ESP_LOGI(TAG, "FLAC rate=%lu channels=%u bits=%u block=%lu duration_ms=%lu audio_start=%lu",
+                     static_cast<unsigned long>(flac_layout.sample_rate), flac_layout.channels, flac_layout.bits,
+                     static_cast<unsigned long>(flac_layout.max_block),
+                     static_cast<unsigned long>(flac_layout.duration_ms),
+                     static_cast<unsigned long>(flac_layout.audio_start));
+            if (!known || !FlacPlayable(flac_layout)) {
+                ESP_LOGW(TAG, "Unsupported FLAC file: %s", filepath.c_str());
+                fclose(f);
+                vTaskDelay(pdMS_TO_TICKS(500));
+                if (!skip_failed_track(filepath)) break;
+                continue;
+            }
+        }
         // Length and seek table; WAV gets its length from the decoder info.
         Mp3Layout mp3_layout;
         const bool mp3_known = is_mp3 && ProbeMp3(f, mp3_layout);
         long wav_file_size = 0;
-        if (!is_mp3 && std::fseek(f, 0, SEEK_END) == 0) wav_file_size = std::ftell(f);
-        std::fseek(f, 0, SEEK_SET);
-        duration_ms_.store(mp3_known ? mp3_layout.duration_ms : 0);
+        if (!is_mp3 && !is_flac && std::fseek(f, 0, SEEK_END) == 0) wav_file_size = std::ftell(f);
+        std::fseek(f, static_cast<long>(flac_layout.audio_start), SEEK_SET);
+        bool flac_header_pending = is_flac;
+        duration_ms_.store(mp3_known ? mp3_layout.duration_ms : flac_layout.duration_ms);
         position_ms_.store(0);
         pending_seek_ms_.store(UINT32_MAX);
-        seekable_.store(mp3_known);
+        seekable_.store(mp3_known || flac_layout.duration_ms > 0);
         uint32_t position_base_ms = 0;
         uint64_t decoded_frames = 0;  // PCM frames since position_base_ms
 
         esp_audio_simple_dec_cfg_t dec_cfg = {};
-        dec_cfg.dec_type = is_mp3 ? ESP_AUDIO_SIMPLE_DEC_TYPE_MP3 : ESP_AUDIO_SIMPLE_DEC_TYPE_WAV;
+        dec_cfg.dec_type = is_mp3    ? ESP_AUDIO_SIMPLE_DEC_TYPE_MP3
+                           : is_flac ? ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC
+                                     : ESP_AUDIO_SIMPLE_DEC_TYPE_WAV;
         esp_audio_simple_dec_handle_t dec_handle = nullptr;
 
         esp_err_t err = esp_audio_simple_dec_open(&dec_cfg, &dec_handle);
@@ -777,7 +819,9 @@ void SdMusicPlayer::PlayerLoop() {
             ESP_LOGI(TAG, "esp_audio_simple_dec opened successfully for %s", filepath.c_str());
             LogMusicRuntime("AFTER_DECODER_OPEN");
             size_t in_buf_size = 2048;
-            size_t out_buf_size = 16384;
+            // A FLAC block is decoded whole or lost: size the buffer for the largest one.
+            size_t out_buf_size = std::max<size_t>(
+                16384, static_cast<size_t>(flac_layout.max_block) * flac_layout.channels * (flac_layout.bits / 8));
             uint8_t* in_buf_ptr =
                 (uint8_t*)heap_caps_malloc(in_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!in_buf_ptr)
@@ -817,18 +861,28 @@ void SdMusicPlayer::PlayerLoop() {
                 }
 
                 const uint32_t seek_ms = pending_seek_ms_.exchange(UINT32_MAX, std::memory_order_acq_rel);
-                if (seek_ms != UINT32_MAX && mp3_known) {
+                if (seek_ms != UINT32_MAX && (mp3_known || is_flac)) {
                     // Drop the queued audio, restart the decoder at the new
-                    // frame boundary (the MP3 decoder resyncs on its own).
-                    const uint32_t offset = Mp3SeekOffset(mp3_layout, seek_ms);
+                    // frame boundary (the MP3 decoder resyncs on its own, the
+                    // FLAC one starts exactly at a frame, after the header).
+                    uint32_t offset = 0;
+                    uint32_t start_ms = seek_ms;
+                    const long resume_at = std::ftell(f);
+                    if (is_flac && !flac::FindFrame(f, flac_layout, seek_ms, offset, start_ms)) {
+                        std::fseek(f, resume_at, SEEK_SET);
+                        continue;
+                    }
+                    if (mp3_known) offset = Mp3SeekOffset(mp3_layout, seek_ms);
                     if (std::fseek(f, static_cast<long>(offset), SEEK_SET) == 0) {
+                        flac_header_pending = is_flac;
                         esp_audio_simple_dec_reset(dec_handle);
                         Application::GetInstance().GetAudioService().DiscardMediaPlayback("music seek");
                         stream_generation = BeginMediaPcmStream();
-                        position_base_ms = seek_ms;
+                        position_base_ms = start_ms;
                         decoded_frames = 0;
-                        position_ms_.store(seek_ms);
-                        ESP_LOGI(TAG, "MUSIC_SEEK ms=%lu offset=%lu", static_cast<unsigned long>(seek_ms),
+                        position_ms_.store(start_ms);
+                        ESP_LOGI(TAG, "MUSIC_SEEK ms=%lu start=%lu offset=%lu", static_cast<unsigned long>(seek_ms),
+                                 static_cast<unsigned long>(start_ms),
                                  static_cast<unsigned long>(offset));
                     }
                 }
@@ -843,7 +897,14 @@ void SdMusicPlayer::PlayerLoop() {
 
                 vTaskDelay(pdMS_TO_TICKS(1));
 
-                size_t bytes_read = fread(in_buf_ptr, 1, in_buf_size, f);
+                size_t header_bytes = 0;
+                if (flac_header_pending) {
+                    flac_header_pending = false;
+                    header_bytes = flac::kHeaderBytes;
+                    std::memcpy(in_buf_ptr, flac_layout.header, header_bytes);
+                }
+                const size_t bytes_read =
+                    header_bytes + fread(in_buf_ptr + header_bytes, 1, in_buf_size - header_bytes, f);
                 bool is_eos = (bytes_read < in_buf_size);
 
                 esp_audio_simple_dec_raw_t raw = {};
@@ -902,7 +963,7 @@ void SdMusicPlayer::PlayerLoop() {
                     }
 
                     if (out_frame.decoded_size > 0 &&
-                        (out_frame.decoded_size & 1U) == 0 &&
+                        (is_flac || (out_frame.decoded_size & 1U) == 0) &&
                         out_frame.decoded_size <= out_buf_size) {
                         // A voice pause or decoder reset discards queued media
                         // and advances the media generation. The SD decoder
@@ -917,7 +978,8 @@ void SdMusicPlayer::PlayerLoop() {
                         }
                         esp_audio_simple_dec_info_t info = {};
                         if (esp_audio_simple_dec_get_info(dec_handle, &info) == ESP_AUDIO_ERR_OK &&
-                            info.sample_rate > 0 && info.bits_per_sample == 16 &&
+                            info.sample_rate > 0 &&
+                            (info.bits_per_sample == 16 || (is_flac && info.bits_per_sample == 24)) &&
                             (info.channel == 1 || info.channel == 2)) {
                             if (!info_logged) {
                                 ESP_LOGI(TAG, "Audio info: sample_rate=%u, channels=%u, bits=%u",
@@ -929,18 +991,23 @@ void SdMusicPlayer::PlayerLoop() {
                                 LogMusicRuntime("BEFORE_FIRST_PCM");
                                 pcm_checkpoint_logged = true;
                             }
-                            size_t num_samples =
-                                out_frame.decoded_size / (info.bits_per_sample / 8);
+                            const size_t num_samples = info.bits_per_sample == 24
+                                                           ? Pcm24To16(out_pcm_buf_ptr, out_frame.decoded_size)
+                                                           : out_frame.decoded_size / 2;
                             decoded_frames += num_samples / info.channel;
                             position_ms_.store(position_base_ms +
                                                static_cast<uint32_t>(decoded_frames * 1000 / info.sample_rate));
-                            if (!is_mp3 && duration_ms_.load() == 0 && wav_file_size > 44)
+                            if (duration_ms_.load() == 0 && wav_file_size > 44)
                                 duration_ms_.store(static_cast<uint32_t>(
                                     static_cast<uint64_t>(wav_file_size - 44) * 1000 /
                                     (static_cast<uint64_t>(info.sample_rate) * info.channel * 2)));
-                            PushMediaPcm(codec, reinterpret_cast<const int16_t*>(out_pcm_buf_ptr),
-                                         num_samples, info.channel, info.sample_rate, target_rate,
-                                         false, stream_generation);
+                            const auto* pcm = reinterpret_cast<const int16_t*>(out_pcm_buf_ptr);
+                            const size_t piece = is_flac ? kFlacPushFrames * info.channel : num_samples;
+                            for (size_t at = 0; at < num_samples && !stop_requested_ && !skip_requested_;
+                                 at += piece)
+                                PushMediaPcm(codec, pcm + at, std::min(piece, num_samples - at),
+                                             info.channel, info.sample_rate, target_rate, false,
+                                             stream_generation);
                             consecutive_failures = 0;
                         }
                     } else if (out_frame.decoded_size > 0) {

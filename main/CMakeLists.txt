@@ -13,8 +13,11 @@ set(SOURCES "audio/audio_codec.cc"
             "media/radio_browser.cc"
             "media/track_title.cc"
             "media/radio_storage.cc"
+            "media/manual_radio.cc"
+            "media/hls_source.cc"
             "media/radio_binary_codec.cc"
             "media/radio_binary_io.cc"
+            "media/flac_file.cc"
             "media/sd_music_player.cc"
             "audio/demuxer/ogg_demuxer.cc"
             "notify/notify_player.cc"
@@ -69,7 +72,9 @@ set(SOURCES "audio/audio_codec.cc"
 
 if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S OR CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
     list(APPEND SOURCES "weather/weather_service.cc")
-    list(APPEND SOURCES "display/saver_glyphs.c")
+    list(APPEND SOURCES "notes/notes_core.cc" "notes/notes_service.cc")
+    list(APPEND SOURCES "media/text_core.cc" "media/text_files.cc")
+    list(APPEND SOURCES "display/saver_glyphs.c" "display/flip_glyphs.c" "display/flip_clock.cc")
     list(APPEND SOURCES "display/nav_icons.c")
     list(APPEND SOURCES "display/neon_core.cc" "display/neon_face.cc")
     if(NOT CMAKE_BUILD_EARLY_EXPANSION)   # the drawing of the neon eyes: less processor time per picture
@@ -77,7 +82,8 @@ if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S OR CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
     endif()
     list(APPEND SOURCES "media/spectrum_analyzer.cc" "media/cover_art.cc" "media/media_resume.cc")
     if(CONFIG_FNK_AUDIUS_MUSIC)
-        list(APPEND SOURCES "media/audius_parse.cc" "media/audius_music.cc" "media/audius_tool.cc")
+        list(APPEND SOURCES "media/audius_parse.cc" "media/audius_music.cc" "media/audius_tool.cc"
+                         "media/bandcamp_music.cc")
     endif()
     list(APPEND SOURCES "music/music_bridge_client.cc" "music/music_service.cc" "music/generated_music_storage.cc" "music/generated_music_job_storage.cc")
 endif()
@@ -151,12 +157,16 @@ if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S)
     set(BOARD_DIR "freenove-fnk0104s")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
-    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+    # The 20 px face does not fit next to the wake word models.
+    set(ASSETS_TEXT_FONT font_noto_sans_basic_16_4)
+    # No emoji pictures in the assets: assets.cc skips them on this board, and
+    # the wake word models need the room.
 elseif(CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
     set(BOARD_DIR "freenove-fnk0104b")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
-    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+    # No emoji pictures in the assets: assets.cc skips them on this board, and
+    # the wake word models need the room.
 endif()
 
 if(NOT BOARD_DIR AND NOT CMAKE_BUILD_EARLY_EXPANSION)
@@ -367,7 +377,13 @@ if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S OR CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
         mdns
     )
 endif()
+set(MAIN_LDFRAGMENTS)
+if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S OR CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
+    list(APPEND MAIN_LDFRAGMENTS "nsnet3_psram.lf")
+endif()
+
 idf_component_register(SRCS ${SOURCES}
+                    LDFRAGMENTS ${MAIN_LDFRAGMENTS}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
@@ -535,9 +551,12 @@ function(build_default_assets_bin)
     )
 
     # Add builtin text font if defined
-    if(BUILTIN_TEXT_FONT)
-        list(APPEND BUILD_ARGS "--builtin_text_font" "${BUILTIN_TEXT_FONT}")
-        string(REPLACE "_basic_" "_common_" COMMON_TEXT_FONT "${BUILTIN_TEXT_FONT}")
+    if(NOT ASSETS_TEXT_FONT)
+        set(ASSETS_TEXT_FONT "${BUILTIN_TEXT_FONT}")
+    endif()
+    if(ASSETS_TEXT_FONT)
+        list(APPEND BUILD_ARGS "--builtin_text_font" "${ASSETS_TEXT_FONT}")
+        string(REPLACE "_basic_" "_common_" COMMON_TEXT_FONT "${ASSETS_TEXT_FONT}")
         set(COMMON_TEXT_FONT_FILE "${NOTO_FONTS_PATH}/cbin/${COMMON_TEXT_FONT}.bin")
         if(EXISTS "${COMMON_TEXT_FONT_FILE}")
             list(APPEND DEFAULT_ASSETS_DEPENDENCIES "${COMMON_TEXT_FONT_FILE}")

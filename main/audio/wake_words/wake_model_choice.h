@@ -21,8 +21,10 @@ constexpr char kNamespace[] = "wake_word";
 constexpr char kKey[] = "model";
 // Keys found in the model names ("wn9_heykira_tts3", "wn9l_heygigi"...) and
 // the names shown in the settings, in list order.
-inline const char* const kKeys[] = {"heykira", "alexa", "jarvis", "heywanda", "hijason", "hiandy", "heygigi"};
-inline const char* const kNames[] = {"Hey Kira", "Alexa", "Jarvis", "Hey Wanda", "Hi Jason", "Hi Andy", "Hey GiGi"};
+inline const char* const kKeys[] = {"heykira", "alexa", "jarvis", "heywanda", "hijason", "hiandy", "heygigi",
+                                    "sophia", "heynova", "heybuddy", "privetesp"};
+inline const char* const kNames[] = {"Hey Kira", "Alexa", "Jarvis", "Hey Wanda", "Hi Jason", "Hi Andy", "Hey GiGi",
+                                     "Sophia", "Hey Nova", "Hey Buddy", "Привет ESP"};
 constexpr int kCount = sizeof(kKeys) / sizeof(kKeys[0]);
 
 inline int IndexOfKey(const std::string& key) {

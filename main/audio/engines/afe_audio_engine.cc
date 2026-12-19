@@ -108,6 +108,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
                 wake_words_.push_back(word);
             }
         }
+        // WakeNet10 models carry a technical label ("privetespru"); the server
+        // gets the word as it is shown in the settings.
+        if (std::strncmp(wakenet_model_name, "wn10", 4) == 0 && wake_choice::ActiveIndex() >= 0) {
+            wake_words_.assign(1, wake_choice::kNames[wake_choice::ActiveIndex()]);
+        }
 #if CONFIG_SEND_WAKE_WORD_DATA
         if (!wake_word_audio_cache_.Initialize(16000 * 2)) {
             ESP_LOGW(TAG, "Wake-word audio upload disabled: PSRAM cache allocation failed");

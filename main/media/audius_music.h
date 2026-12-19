@@ -25,9 +25,15 @@
 // when one ends, the next 10 follow the last one. The same question gets the same answer from Audius, so the place that
 // was reached is kept in NVS together with the chosen mood and genre. The API terms of Audius allow caching for the
 // session only: nothing of the catalog is written to the card or to the flash.
+//
+// A second object of the same kind is the Bandcamp list (Bandcamp()): the tracks of the last artist or song asked for by
+// voice (no moods and genres), up to 50 answers in pages of 10; the words and the place are kept in NVS ("bandcamp").
+// Each source can be switched off in the sound settings: its list is not shown and the assistant does not search it.
 class AudiusMusic {
 public:
     static constexpr int kPageSize = 10;
+
+    enum class Source : uint8_t { Audius, Bandcamp };
 
     struct Snapshot {
         std::vector<AudiusTrack> tracks;
@@ -36,15 +42,28 @@ public:
         bool failed = false;      // the last load did not work
         uint32_t revision = 0;
         bool unavailable = false;  // kMaxFailures tracks in a row did not play (shown until the next try)
+        bool no_question = false;  // Bandcamp: nothing was asked for yet
     };
 
     // The names Audius knows, in the order they are offered.
     static const std::vector<const char*>& Moods();
     static const std::vector<const char*>& Genres();
 
-    static AudiusMusic& GetInstance();
+    static AudiusMusic& GetInstance();  // Audius
+    static AudiusMusic& Bandcamp();
+    // The list a track of the radio player belongs to; nullptr: it is not a track of a list.
+    static AudiusMusic* ForTrack(const RadioStationInfo& station);
+
+    // The choice in the sound settings (NVS "audius" / "bandcamp", key "on"; both on by default).
+    static bool SourceEnabled(Source source);
+    static void SetSourceEnabled(Source source, bool enabled);
+
+    Source source() const { return source_; }
+    bool Enabled() const { return SourceEnabled(source_); }
 
     static std::string StreamUrl(const std::string& id);
+    // The address the radio player gets for a track of this list.
+    std::string TrackUrl(const std::string& id) const;
     static bool IsAudiusTrack(const RadioStationInfo& station);
 
     // Reads the saved choice. Once, from the main task, before anything else uses the object.
@@ -82,13 +101,15 @@ public:
                 std::vector<AudiusTrack>* tracks);
 
 private:
-    AudiusMusic() = default;
+    explicit AudiusMusic(Source source) : source_(source) {}
+    const char* Space() const { return source_ == Source::Audius ? "audius" : "bandcamp"; }
 
     struct Question {
         std::string words, mood, genre;
         int offset = 0;
         bool skip_played = false;  // leave out what was heard in this session
         bool random_page = false;
+        bool fresh = false;        // Bandcamp: ask the site again instead of the answer kept from before
     };
     struct Job {
         Question question;
@@ -107,6 +128,7 @@ private:
     static void TaskEntry(void* arg);
     void Worker();
     bool Fetch(const Question& question, int offset, std::vector<AudiusTrack>* tracks, int* raw_count);
+    bool FetchBandcamp(const Question& question, int offset, std::vector<AudiusTrack>* tracks, int* raw_count);
     bool LoadPage(const Question& question, Page* page);
     void ApplyLocked(const Question& question, Page page);
     void RunJob(Job job);
@@ -132,6 +154,10 @@ private:
     void BeginTryLocked();             // a track started by the user: a new try
     std::unique_ptr<Job> pending_;     // the latest question wins
     TaskHandle_t task_ = nullptr;
+    const Source source_;
+    // Bandcamp answers all its tracks at once: they are kept for the words they answer, pages are cut from them.
+    std::string answer_words_;
+    std::vector<AudiusTrack> answer_;
 };
 
 // The voice tool music.play: a song of the card, a song or an artist online, or a queue by mood and genre.

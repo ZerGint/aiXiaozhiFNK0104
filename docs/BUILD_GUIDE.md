@@ -27,12 +27,13 @@ From the repository root:
 .\build_fnk.ps1 -Board freenove-fnk0104s -Language en    # ES3C40P, English
 .\build_fnk.ps1 -Board freenove-fnk0104b                 # ES3C28P, Russian
 .\build_fnk.ps1 -Board freenove-fnk0104b -Language en    # ES3C28P, English
+.\build_fnk.ps1 -Language uk                             # ES3C40P, Ukrainian
 ```
 
 If script execution is blocked: `powershell -NoProfile -ExecutionPolicy Bypass -File .\build_fnk.ps1`.
 
 The script only sets variables of its own process, checks the tool versions and runs
-`scripts/build.py <board> --name <es3c40p|es3c28p> --language <ru-RU|en-US>`, which reads the
+`scripts/build.py <board> --name <es3c40p|es3c28p> --language <ru-RU|en-US|uk-UA>`, which reads the
 build entry in `main/boards/<board>/config.json` (the extra `sdkconfig` options of the board),
 selects the language and runs `idf.py build`. The result is `build\xiaozhi.bin`; the first
 build downloads the components of the ESP-IDF component registry (several minutes).
@@ -66,7 +67,7 @@ The browser installer at https://zergint.github.io/flasher/ does the same for th
 
 ## Changing the code
 
-- **Interface texts**: `main/assets/locales/ru-RU/language.json` and `en-US/language.json`; keys are `UI_...`
+- **Interface texts**: `main/assets/locales/ru-RU/language.json`, `en-US/language.json` and `uk-UA/language.json`; keys are `UI_...`
   (`scripts/check_ui_strings.py` checks that both files have the same keys).
 - **Board pins and options**: `main/boards/<board>/config.h`; board build options in `config.json`.
 - **Features**: Kconfig options in `main/Kconfig.projbuild` (for example `FNK_AUDIUS_MUSIC`).

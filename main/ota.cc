@@ -81,6 +81,42 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     return http;
 }
 
+// Sets the system clock to the local time of the server's answer.
+static bool ApplyServerTime(const cJSON* root) {
+    cJSON* server_time = cJSON_GetObjectItem(root, "server_time");
+    cJSON* timestamp = cJSON_GetObjectItem(server_time, "timestamp");
+    if (!cJSON_IsNumber(timestamp)) return false;
+    cJSON* timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");  // minutes
+    const int offset = cJSON_IsNumber(timezone_offset) ? timezone_offset->valueint : 0;
+    g_server_timezone_offset_minutes.store(offset);
+    const double ms = timestamp->valuedouble + offset * 60.0 * 1000.0;
+    struct timeval tv;
+    tv.tv_sec = static_cast<time_t>(ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>(static_cast<long long>(ms) % 1000) * 1000;
+    settimeofday(&tv, NULL);
+    return true;
+}
+
+bool Ota::SyncTime() {
+    const std::string url = GetCheckVersionUrl();
+    if (url.length() < 10) return false;
+    auto http = SetupHttp();
+    std::string data = Board::GetInstance().GetSystemInfoJson();
+    const std::string method = data.empty() ? "GET" : "POST";
+    http->SetContent(std::move(data));
+    if (!http->Open(method, url)) return false;
+    if (http->GetStatusCode() != 200) {
+        http->Close();
+        return false;
+    }
+    data = http->ReadAll();
+    http->Close();
+    cJSON* root = cJSON_Parse(data.c_str());
+    const bool ok = root != nullptr && ApplyServerTime(root);
+    cJSON_Delete(root);
+    return ok;
+}
+
 /* 
  * Specification: https://ccnphfhqs21z.feishu.cn/wiki/FjW6wZmisimNBBkov6OcmfvknVd
  */
@@ -195,30 +231,8 @@ esp_err_t Ota::CheckVersion() {
         ESP_LOGI(TAG, "No websocket section found!");
     }
 
-    has_server_time_ = false;
-    cJSON *server_time = cJSON_GetObjectItem(root, "server_time");
-    if (cJSON_IsObject(server_time)) {
-        cJSON *timestamp = cJSON_GetObjectItem(server_time, "timestamp");
-        cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
-        
-        if (cJSON_IsNumber(timestamp)) {
-            // 设置系统时间
-            struct timeval tv;
-            double ts = timestamp->valuedouble;
-            
-            // 如果有时区偏移，计算本地时间
-            if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000); // 转换分钟为毫秒
-            }
-            g_server_timezone_offset_minutes.store(
-                cJSON_IsNumber(timezone_offset) ? timezone_offset->valueint : 0);
-            
-            tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
-            tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
-            settimeofday(&tv, NULL);
-            has_server_time_ = true;
-        }
-    } else {
+    has_server_time_ = ApplyServerTime(root);
+    if (!has_server_time_) {
         ESP_LOGW(TAG, "No server_time section found!");
     }
 

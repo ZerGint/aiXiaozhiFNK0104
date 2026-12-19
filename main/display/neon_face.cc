@@ -6,6 +6,8 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <freertos/idf_additions.h>
 
 namespace {
@@ -13,14 +15,21 @@ constexpr char kTag[] = "NeonFace";
 constexpr uint32_t kFrameMs = 66;  // at most 15 pictures a second; a still face is not drawn again
 neon::Colours FaceColours() {
     neon::Colours colours;
-    colours.background = 0x000000;  // the AI panel is black
-    colours.light = ui_theme::kThemes[ui_theme::ActiveIndex()].neon;
+    colours.background = ui_theme::FaceBackground();  // the AI panel behind it
+    colours.light = ui_theme::FaceNeon();
     return colours;
 }
 }  // namespace
 
 NeonFace::~NeonFace() {
-    if (task_ != nullptr) vTaskDeleteWithCaps(task_);
+    if (task_ != nullptr) {
+        // Let a picture in progress finish before its buffer is freed: the
+        // LVGL task (this one) gives no new job meanwhile. A picture takes
+        // a few ms; give up waiting after 500 ms.
+        for (int i = 0; i < 500 && busy_.load(std::memory_order_acquire); ++i) vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDeleteWithCaps(task_);
+        task_ = nullptr;
+    }
     if (job_ready_ != nullptr) vSemaphoreDelete(job_ready_);
     if (root_ != nullptr) lv_obj_delete(root_);
     heap_caps_free(buffers_[0]);

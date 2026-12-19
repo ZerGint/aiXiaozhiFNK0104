@@ -42,6 +42,11 @@ public:
 
     virtual void OutputData(std::vector<int16_t>& data);
     virtual void OutputData(const int16_t* data, size_t samples);
+    // Stereo media (music, radio): interleaved L, R frames. Only an output
+    // that reports stereo_media_output() gets them; the default mixes them
+    // down to mono, so every other codec keeps its mono path.
+    virtual bool stereo_media_output() const { return false; }
+    virtual void OutputStereoData(const int16_t* data, size_t frames);
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
 

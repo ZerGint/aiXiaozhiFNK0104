@@ -3,6 +3,7 @@
 #include "custom_ota_policy.h"
 
 #include "ota/minimal_updater.h"
+#include "ota/update_history.h"
 
 #include "assets/lang_config.h"
 #include "board.h"
@@ -48,11 +49,13 @@ constexpr char kTag[] = "CustomOta";
 constexpr char kCompiledBoardType[] = "es3c28p";
 constexpr char kManifestUrl[] =
     "https://api.github.com/repos/ZerGint/flasher/contents/update/ES3C28P/stable.json?ref=main";
+constexpr char kHistoryUrl[] = "https://raw.githubusercontent.com/ZerGint/flasher/main/update/ES3C28P/changes-%s.txt";
 constexpr char kUserAgent[] = "ES3C28P-OTA";
 #else
 constexpr char kCompiledBoardType[] = "es3c40p";
 constexpr char kManifestUrl[] =
     "https://api.github.com/repos/ZerGint/flasher/contents/update/ES3C40P/stable.json?ref=main";
+constexpr char kHistoryUrl[] = "https://raw.githubusercontent.com/ZerGint/flasher/main/update/ES3C40P/changes-%s.txt";
 constexpr char kUserAgent[] = "ES3C40P-OTA";
 #endif
 constexpr char kChip[] = "esp32s3";
@@ -65,8 +68,11 @@ constexpr char kStagedInfoTmp[] = "/sdcard/update/staged-info.tmp";
 constexpr char kStagedInfoPath[] = "/sdcard/update/staged-info.json";
 constexpr size_t kManifestLimit = 8 * 1024;
 constexpr size_t kGithubResponseLimit = 16 * 1024;
+constexpr size_t kHistoryLimit = 8 * 1024;   // read from the newest on
+constexpr size_t kHistoryShown = 3 * 1024;   // in the window
 constexpr size_t kIoBufferSize = 4096;
 CustomOtaPolicy::StableUpdateMetadata g_stable_update_metadata;
+std::string g_update_history;
 
 bool ParseTriplet(const char* value, int out[3]) {
     if (!value || !*value) return false;
@@ -240,6 +246,37 @@ bool FetchGithubManifest(NetworkInterface* network, std::string* manifest) {
     return true;
 }
 
+// The history of changes: only for reading, an update does not depend on it.
+std::string FetchHistory(NetworkInterface* network, const char* language) {
+    char url[160];
+    snprintf(url, sizeof(url), kHistoryUrl, language);
+    auto http = network->CreateHttp(0);
+    http->SetTimeout(5000);
+    http->SetHeader("User-Agent", kUserAgent);
+    std::string text;
+    if (!http->Open("GET", url)) {
+        ESP_LOGW(kTag, "OTA_HISTORY_SKIPPED reason=http");
+        return text;
+    }
+    const int status = http->GetStatusCode();
+    std::unique_ptr<char[]> chunk(new (std::nothrow) char[2048]);
+    bool ok = status == 200 && chunk;
+    while (ok && text.size() < kHistoryLimit) {
+        const int count = http->Read(chunk.get(), 2048);
+        if (count == 0) break;
+        ok = count > 0;
+        if (ok) text.append(chunk.get(), std::min(static_cast<size_t>(count), kHistoryLimit - text.size()));
+    }
+    http->Close();
+    if (!ok) {
+        ESP_LOGW(kTag, "OTA_HISTORY_SKIPPED reason=read status=%d", status);
+        text.clear();
+    }
+    // Longer than the limit: without the line that was cut.
+    if (text.size() >= kHistoryLimit) text.resize(text.rfind('\n') + 1);
+    return text;
+}
+
 struct StableManifestFields {
     cJSON* root = nullptr;
     cJSON* version = nullptr;
@@ -250,6 +287,7 @@ struct StableManifestFields {
     cJSON* chip = nullptr;
     cJSON* language = nullptr;
     cJSON* release_id = nullptr;
+    cJSON* notes = nullptr;  // optional
 };
 
 enum class ParseResult { kValid, kNoBuild, kInvalid };
@@ -302,6 +340,7 @@ ParseResult ParseStableManifest(const std::string& manifest, const char* languag
     fields->chip = selected ? cJSON_GetObjectItem(selected, "chip") : nullptr;
     fields->language = selected ? cJSON_GetObjectItem(selected, "language") : nullptr;
     fields->release_id = selected ? cJSON_GetObjectItem(selected, "release_id") : nullptr;
+    fields->notes = selected ? cJSON_GetObjectItem(selected, "notes") : nullptr;
     const bool valid = cJSON_IsObject(selected) && cJSON_IsString(fields->version) &&
                        CustomOtaPolicy::IsValidRemoteStableVersion(fields->version->valuestring) &&
                        cJSON_IsNumber(fields->size) && fields->size->valuedouble > 0.0 &&
@@ -782,6 +821,7 @@ namespace {
 
 CheckResult CheckBuild(const char* language, VersionRule rule) {
     g_stable_update_metadata = {};
+    g_update_history.clear();
     auto& metadata = g_stable_update_metadata;
     metadata.result = CheckResult::kFailed;
     metadata.language_change = rule == VersionRule::kSameOrNewer;
@@ -818,6 +858,17 @@ CheckResult CheckBuild(const char* language, VersionRule rule) {
     strncpy(metadata.board, fields.board->valuestring, sizeof(metadata.board) - 1);
     strncpy(metadata.chip, fields.chip->valuestring, sizeof(metadata.chip) - 1);
     strncpy(metadata.language, fields.language->valuestring, sizeof(metadata.language) - 1);
+    if (cJSON_IsString(fields.notes)) {
+        // Older firmware ignores the field. Cut a long text before a UTF-8
+        // continuation byte so that no character is split.
+        size_t length = strnlen(fields.notes->valuestring, sizeof(metadata.notes) - 1);
+        while (length > 0 && length < strlen(fields.notes->valuestring) &&
+               (static_cast<unsigned char>(fields.notes->valuestring[length]) & 0xC0) == 0x80) {
+            --length;
+        }
+        memcpy(metadata.notes, fields.notes->valuestring, length);
+        metadata.notes[length] = '\0';
+    }
     ESP_LOGI(kTag, "OTA_VERSION_PARSE status=pass version=%s language=%s release_id=%s", metadata.version,
              metadata.language, fields.release_id->valuestring);
     const bool url_fits = strlen(fields.url->valuestring) < sizeof(metadata.url);
@@ -825,6 +876,13 @@ CheckResult CheckBuild(const char* language, VersionRule rule) {
     metadata.update_available = url_fits && VersionAllowed(descriptor->version, metadata.version, rule);
     if (metadata.update_available) {
         metadata.result = CheckResult::kAvailable;
+        if (rule == VersionRule::kNewer) {
+            g_update_history = update_history::Select(FetchHistory(network, language), descriptor->version,
+                                                      metadata.version, kHistoryShown, IsStrictStableVersion,
+                                                      CompareStableVersions);
+            ESP_LOGI(kTag, "OTA_HISTORY since=%s bytes=%u", descriptor->version,
+                     static_cast<unsigned>(g_update_history.size()));
+        }
     } else if (!url_fits) {
         metadata.result = CheckResult::kFailed;
     } else {
@@ -856,6 +914,10 @@ bool IsUpdateAvailable() {
 
 const StableUpdateMetadata& GetStableUpdateMetadata() {
     return g_stable_update_metadata;
+}
+
+std::string GetUpdateChanges() {
+    return g_update_history.empty() ? std::string(g_stable_update_metadata.notes) : g_update_history;
 }
 
 bool RequestFirmwareInstall() {
