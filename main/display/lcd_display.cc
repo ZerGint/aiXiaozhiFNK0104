@@ -55,6 +55,13 @@
 #include "media/radio_browser.h"
 #include "media/audius_music.h"
 #include "media/sd_music_player.h"
+
+#include "thai_text.h"
+
+#if CONFIG_LANGUAGE_TH_TH
+#define lv_label_set_text ThaiShapeLabelSetText
+#define lv_label_set_text_fmt ThaiShapeLabelSetTextFmt
+#endif
 #if CONFIG_BOARD_TYPE_FREENOVE_FNK0104S || CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
 #include <wifi_manager.h>
 #include "boards/freenove-fnk0104s/home_assistant_settings_server.h"
@@ -94,9 +101,12 @@ static bool s_bus_slow = false;
 #define font_noto_sans_radio_14_4 font_noto_sans_radio_12_4
 #define font_noto_sans_basic_30_4 font_noto_sans_basic_20_4
 #define font_material_symbols_30_4 font_material_symbols_20_4
+// Montserrat with a Thai fallback face, so any label can show Thai text.
+static lv_font_t g_fnk_b_default_font;
+static lv_font_t g_fnk_b_small_font;
 #undef LV_FONT_DEFAULT
-#define LV_FONT_DEFAULT (&lv_font_montserrat_12)
-#define FNK_B_SMALL_FONT (&lv_font_montserrat_10)
+#define LV_FONT_DEFAULT (&g_fnk_b_default_font)
+#define FNK_B_SMALL_FONT (&g_fnk_b_small_font)
 // Overlays sized from the screen resolution use the same logical canvas.
 #undef LV_HOR_RES
 #define LV_HOR_RES (s_portrait ? 320 : 480)
@@ -197,6 +207,7 @@ LV_FONT_DECLARE(font_noto_emoji_30_4);
 LV_FONT_DECLARE(font_noto_sans_basic_30_4);
 LV_FONT_DECLARE(font_noto_sans_radio_16_4);
 LV_FONT_DECLARE(font_noto_sans_radio_14_4);
+LV_FONT_DECLARE(font_thai_fallback_16_4);
 LV_FONT_DECLARE(font_noto_sans_symbols_star_20_4);
 LV_FONT_DECLARE(font_material_symbols_shuffle_20_4);
 
@@ -561,7 +572,18 @@ constexpr const char* kProjectShuffleIcon = "\xEE\x81\x83"; // U+E043
 }
 
 void LcdDisplay::InitializeLcdThemes() {
+#if CONFIG_BOARD_TYPE_FREENOVE_FNK0104B
+    g_fnk_b_default_font = lv_font_montserrat_12;
+    g_fnk_b_small_font = lv_font_montserrat_10;
+#if CONFIG_LANGUAGE_TH_TH
+    g_fnk_b_default_font.fallback = &font_noto_sans_radio_16_4;
+    g_fnk_b_small_font.fallback = &font_noto_sans_radio_16_4;
+#endif
+#endif
     auto text_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_TEXT_FONT);
+#if CONFIG_LANGUAGE_TH_TH
+    text_font->SetFallback(&font_thai_fallback_16_4);
+#endif
     auto icon_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_ICON_FONT);
     auto large_icon_font = std::make_shared<LvglBuiltInFont>(&font_material_symbols_30_4);
     auto emoji_font = std::make_shared<LvglBuiltInFont>(&font_noto_emoji_30_4);
@@ -2696,7 +2718,8 @@ void LcdDisplay::SetupUI() {
 #else
         static constexpr const char* kBoardModel = "ES3C40P";
 #endif
-        char device_title[64];
+        // Thai amplifier names are long; the old 64-byte buffer truncated them.
+        char device_title[160];
         snprintf(device_title, sizeof(device_title), "%s · %s", kBoardModel,
                  !FnkExternalAmpSelected() ? Lang::Strings::UI_AMP_INTERNAL_FULL
                  : FnkExternalDacSelected() ? Lang::Strings::UI_EXT_OUTPUT_DAC_FULL
@@ -5724,6 +5747,7 @@ const FirmwareLanguage kFirmwareLanguages[] = {
     {"RU", Lang::Strings::UI_LANGUAGE_NAME_RU},
     {"EN", Lang::Strings::UI_LANGUAGE_NAME_EN},
     {"UK", Lang::Strings::UI_LANGUAGE_NAME_UK},
+    {"TH", Lang::Strings::UI_LANGUAGE_NAME_TH},
 };
 constexpr int kFirmwareLanguageCount = sizeof(kFirmwareLanguages) / sizeof(kFirmwareLanguages[0]);
 

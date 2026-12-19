@@ -5,12 +5,15 @@
 #include "system_info.h"
 #include "settings.h"
 #include "assets/lang_config.h"
+#include "time_offset.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_network.h>
 #include <esp_log.h>
 #include <esp_mac.h>
+#include <esp_netif_sntp.h>
+#include <sys/time.h>
 #include <utility>
 
 #include <material_symbols.h>
@@ -22,11 +25,21 @@
 #endif
 
 static const char *TAG = "WifiBoard";
+static bool sntp_started = false;
+
+// SNTP hands the system absolute UTC time. The local timezone must be in place
+// for every timestamp, so it is applied again on each sync.
+static void OnSntpSynced(struct timeval* tv) {
+    (void)tv;
+    TimeOffset::ApplySystemTimezone();
+}
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
 
 WifiBoard::WifiBoard() {
+    // Apply the local timezone before any clock is shown, even before SNTP.
+    TimeOffset::ApplySystemTimezone();
     // Create connection timeout timer
     esp_timer_create_args_t timer_args = {
         .callback = OnWifiConnectTimeout,
@@ -125,6 +138,21 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
 #endif
             in_config_mode_ = false;
             ESP_LOGI(TAG, "Connected to WiFi: %s", data.c_str());
+            // The device clock always shows Thailand time, whatever the
+            // weather city is.
+            TimeOffset::ApplySystemTimezone();
+            // Sync the system clock for the calendar and the top-bar clock.
+            if (!sntp_started) {
+                esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+                sntp_cfg.wait_for_sync = false;
+                sntp_cfg.sync_cb = OnSntpSynced;
+                const esp_err_t sntp_err = esp_netif_sntp_init(&sntp_cfg);
+                sntp_started = true;
+                if (sntp_err == ESP_OK)
+                    ESP_LOGI(TAG, "SNTP started: pool.ntp.org");
+                else
+                    ESP_LOGW(TAG, "SNTP start failed: %s", esp_err_to_name(sntp_err));
+            }
             break;
         case NetworkEvent::Scanning:
             ESP_LOGI(TAG, "WiFi scanning");

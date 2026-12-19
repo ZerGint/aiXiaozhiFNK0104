@@ -15,6 +15,15 @@
 #include "lvgl_display.h"
 #include "lvgl_theme.h"
 #include "settings.h"
+#include "thai_text.h"
+
+#if CONFIG_LANGUAGE_TH_TH
+extern "C" {
+LV_FONT_DECLARE(font_thai_fallback_16_4);
+}
+#define lv_label_set_text ThaiShapeLabelSetText
+#define lv_label_set_text_fmt ThaiShapeLabelSetTextFmt
+#endif
 
 #define TAG "Display"
 
@@ -49,6 +58,10 @@ bool LvglDisplay::SetTextFont(std::shared_ptr<LvglFont> text_font) {
     if (text_font == nullptr || text_font->font() == nullptr) {
         return false;
     }
+
+#if CONFIG_LANGUAGE_TH_TH
+    text_font->SetFallback(&font_thai_fallback_16_4);
+#endif
 
     DisplayLockGuard lock(this);
     auto& theme_manager = LvglThemeManager::GetInstance();

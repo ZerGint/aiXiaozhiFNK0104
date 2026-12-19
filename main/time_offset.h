@@ -14,6 +14,14 @@ namespace TimeOffset {
 constexpr int kMinHours = -10;
 constexpr int kMaxHours = 10;
 
+// The clock on this device always uses Thailand time (UTC+7). The weather
+// city has its own timezone for forecasts and must not change this.
+constexpr int kDefaultUtcOffsetHours = 7;
+
+// Sets the C library timezone to UTC+kDefaultUtcOffsetHours. Call it at boot
+// and after every SNTP sync so the shown time never falls back to UTC.
+void ApplySystemTimezone();
+
 int GetHours();
 // Clamps to [kMinHours, kMaxHours], persists and returns the stored value.
 int SetHours(int hours);

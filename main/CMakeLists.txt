@@ -2,6 +2,8 @@
 set(SOURCES "audio/audio_codec.cc"
             "time_offset.cc"
             "display/lvgl_psram_allocator.c"
+            "display/thai_text.cc"
+            "fonts/font_thai_fallback_16_4.c"
             "fonts/font_noto_sans_radio_16_4.c"
             "fonts/font_noto_sans_symbols_star_20_4.c"
             "fonts/font_material_symbols_shuffle_20_4.c"

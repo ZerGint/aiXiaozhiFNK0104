@@ -242,6 +242,7 @@
         "UI_LANGUAGE_NAME_RU": "Русский",
         "UI_LANGUAGE_NAME_EN": "English",
         "UI_LANGUAGE_NAME_UK": "Українська",
+        "UI_LANGUAGE_NAME_TH": "Thai",
         "UI_LANGUAGE_CONFIRM": "Change the language to %s?\\nVersion %s will be downloaded.\\nThe device will restart.",
         "UI_CHECKING_THE_BUILDS": "Checking the builds...",
         "UI_NO_BUILD_IN_THIS_LANGUAGE": "No build in this language yet",
