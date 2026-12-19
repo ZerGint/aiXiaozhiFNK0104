@@ -8229,11 +8229,15 @@ void LcdDisplay::ApplyOtaPartitionSnapshot(const OtaPartitionSwitcher::Snapshot&
         lv_obj_set_style_bg_color(button, active ? kAccent
                                                  : (boot_target ? lv_color_hex(0xD97706) : kCardHi),
                                   0);
-        lv_obj_set_style_text_color(button, active ? kOnAccent : kText, 0);
+        // Black text on the green (running) and amber (boot target) fills:
+        // the white accent text was hard to read on these small buttons.
+        const lv_color_t text_color = (active || boot_target) ? lv_color_black() : kText;
+        lv_obj_set_style_text_color(button, text_color, 0);
         if (info.selectable && !active && !boot_target) lv_obj_clear_state(button, LV_STATE_DISABLED);
         else lv_obj_add_state(button, LV_STATE_DISABLED);
         auto* label = lv_obj_get_child(button, 0);
         if (label) {
+            lv_obj_set_style_text_color(label, text_color, 0);
             char text[80] = {};
             const bool empty_slot =
                 !inspected || !info.present ||
