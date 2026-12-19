@@ -242,6 +242,7 @@
         "UI_LANGUAGE_NAME_RU": "Русский",
         "UI_LANGUAGE_NAME_EN": "English",
         "UI_LANGUAGE_NAME_UK": "Українська",
+        "UI_LANGUAGE_NAME_TH": "Тайский",
         "UI_LANGUAGE_CONFIRM": "Сменить язык на %s?\\nБудет загружена версия %s.\\nУстройство перезагрузится.",
         "UI_CHECKING_THE_BUILDS": "Проверка сборок...",
         "UI_NO_BUILD_IN_THIS_LANGUAGE": "Сборки на этом языке пока нет",

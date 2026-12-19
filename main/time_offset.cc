@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 #include "settings.h"
 
@@ -21,6 +23,15 @@ std::atomic<int> g_hours{kNotLoaded};
 }  // namespace
 
 namespace TimeOffset {
+
+void ApplySystemTimezone() {
+    // POSIX TZ uses the inverted sign: "ICT-7" means UTC+7.
+    char tz[16];
+    std::snprintf(tz, sizeof(tz), "ICT-%d", kDefaultUtcOffsetHours);
+    setenv("TZ", tz, 1);
+    tzset();
+    ESP_LOGI(kTag, "TIMEZONE_SET tz=%s", tz);
+}
 
 int GetHours() {
     int hours = g_hours.load(std::memory_order_acquire);

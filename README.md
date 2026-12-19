@@ -15,7 +15,7 @@ repository if you want to read the code, change it or build the firmware yoursel
 ## What is in it
 
 - Voice assistant (wake word, speech to the XiaoZhi server of your choice, MCP tools for the device).
-- Russian, English and Ukrainian interface (chosen at build time; the board can switch by itself over the air).
+- Russian, English, Ukrainian and Thai interface (chosen at build time; the board can switch by itself over the air).
 - Colour themes, a touch interface with Home, Radio, Music, Weather and Settings pages.
 - Internet radio, music from the SD card (MP3, FLAC and more), [Audius](https://audius.co/) and [Bandcamp](https://bandcamp.com/) streaming (free tracks of independent artists; streaming only, nothing is stored).
 - Text files from the SD card read aloud with a bookmark, notes, reminders and timers.
@@ -34,7 +34,12 @@ Xtensa GCC 15.2.0 toolchain that the published images are built with) and PowerS
 .\build_fnk.ps1                                          # ES3C40P, Russian
 .\build_fnk.ps1 -Board freenove-fnk0104b -Language en    # ES3C28P, English
 .\build_fnk.ps1 -Language uk                             # ES3C40P, Ukrainian
+.\build_fnk.ps1 -Board freenove-fnk0104b -Language th    # ES3C28P, Thai
 ```
+
+Thai (`th` / `th-TH`) adds Thai fonts with Thai text shaping (`main/display/thai_text.cc`),
+a complete `th-TH` locale and the ICT-7 timezone. Thai is offered in Settings > System >
+Language like the other languages and uses the same over-the-air switch as upstream.
 
 The image is `build\xiaozhi.bin`. See [docs/BUILD_GUIDE.md](docs/BUILD_GUIDE.md) for what the
 script does, the memory layout and how to flash. Components from the ESP-IDF component registry

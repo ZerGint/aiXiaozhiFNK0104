@@ -29,6 +29,13 @@
 #endif
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+#include "thai_text.h"
+
+#if CONFIG_LANGUAGE_TH_TH
+LV_FONT_DECLARE(font_thai_fallback_16_4);
+#define lv_label_set_text ThaiShapeLabelSetText
+#define lv_label_set_text_fmt ThaiShapeLabelSetTextFmt
+#endif
 
 #endif
 
@@ -223,7 +230,14 @@ void MinimalOtaDisplay::ShowUpdating() {
         s_label = lv_label_create(s_screen);
         lv_label_set_text(s_label, Lang::Strings::UI_UPDATE_TITLE);
         lv_obj_set_style_text_color(s_label, lv_color_white(), 0);
+#if CONFIG_LANGUAGE_TH_TH
+        static lv_font_t s_ota_text_font;
+        s_ota_text_font = BUILTIN_TEXT_FONT;
+        s_ota_text_font.fallback = &font_thai_fallback_16_4;
+        lv_obj_set_style_text_font(s_label, &s_ota_text_font, 0);
+#else
         lv_obj_set_style_text_font(s_label, &BUILTIN_TEXT_FONT, 0);
+#endif
         lv_obj_align(s_label, LV_ALIGN_CENTER, 0, 0);
     }
     lv_disp_load_scr(s_screen);

@@ -29,7 +29,12 @@ lv_font_t* DynamicGlyphCache::EnsureFont(const lv_font_t* base_font, uint8_t bpp
     font_.static_bitmap = 0;
     font_.underline_position = base_font->underline_position;
     font_.underline_thickness = base_font->underline_thickness;
-    font_.fallback = nullptr;
+    // Keep the theme font's fallback (e.g. the Thai fallback font); only skip the
+    // synthetic glyph font itself so the chain does not point back to us.
+    if (base_font->fallback != &font_) {
+        base_fallback_ = base_font->fallback;
+    }
+    font_.fallback = base_fallback_;
     font_.user_data = nullptr;
     font_.dsc = &dsc_;
     initialized_ = true;

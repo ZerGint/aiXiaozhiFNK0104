@@ -38,6 +38,7 @@ private:
     uint8_t bpp_ = 0;
     uint64_t use_counter_ = 0;
     lv_font_t font_{};
+    const lv_font_t* base_fallback_ = nullptr;
     lv_font_fmt_txt_dsc_t dsc_{};
     TextGlyphVector<Entry> entries_;
     TextGlyphVector<uint8_t> bitmap_blob_;
