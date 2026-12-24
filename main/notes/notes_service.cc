@@ -8,6 +8,7 @@
 #include <esp_timer.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include <algorithm>
@@ -70,6 +71,36 @@ cJSON* NoteJson(const Note& note, size_t max_chars = notes_core::kMaxTextChars) 
 void AddNow(cJSON* json) {
     const int64_t now = NotesService::LocalNow();
     cJSON_AddStringToObject(json, "now", now > 0 ? Moment(now).c_str() : "clock not set");
+}
+
+// The explanation of notes_core::Build() for the assistant as a code for the page.
+const char* WebCode(const char* error) {
+    const std::string text = error;
+    if (text.find("text") == 0) return "text";
+    if (text.find("clock") != std::string::npos) return "clock";
+    if (text.find("passed") != std::string::npos) return "past";
+    if (text.find("day must") == 0) return "day";
+    return "time";
+}
+
+// Runs `work` on the main task and waits for its answer; "busy" when the main
+// task does not get to it in time (it still runs later, on its own state).
+template <typename Work>
+const char* OnMainTask(Work work) {
+    struct State {
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        const char* result = nullptr;
+        ~State() {
+            if (done) vSemaphoreDelete(done);
+        }
+    };
+    auto state = std::make_shared<State>();
+    if (state->done == nullptr) return "busy";
+    Application::GetInstance().Schedule([state, work]() mutable {
+        state->result = work();
+        xSemaphoreGive(state->done);
+    });
+    return xSemaphoreTake(state->done, pdMS_TO_TICKS(3000)) == pdTRUE ? state->result : "busy";
 }
 
 cJSON* Error(const char* message) {
@@ -171,6 +202,43 @@ void NotesService::RemoveAsync(int id) {
     Application::GetInstance().Schedule([this, id]() {
         std::lock_guard<std::mutex> lock(mutex_);
         RemoveLocked(id);
+    });
+}
+
+const char* NotesService::SaveFromWeb(int id, const notes_core::Request& request) {
+    Note note;
+    if (const char* error = notes_core::Build(request, LocalNow(), note)) return WebCode(error);
+    return OnMainTask([this, id, note]() mutable -> const char* {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (id != 0) {
+            Note* old = FindLocked(id);
+            if (old == nullptr) return "not_found";
+            note.id = id;
+            note.slot = old->slot;
+            if (!StoreLocked(note)) return "store";
+            *old = note;
+            LeaveQueueLocked(id);  // an open reminder of the old text closes
+        } else {
+            if (notes_.size() >= notes_core::kMaxNotes) return "full";
+            for (note.slot = 0; std::any_of(notes_.begin(), notes_.end(),
+                                            [&](const Note& other) { return other.slot == note.slot; });) {
+                ++note.slot;
+            }
+            note.id = last_id_ + 1;
+            if (!StoreLocked(note)) return "store";
+            last_id_ = note.id;
+            notes_.push_back(note);
+        }
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        ESP_LOGI(kTag, "NOTE_WEB_SAVED id=%d kind=%d", note.id, static_cast<int>(note.kind));
+        return nullptr;
+    });
+}
+
+const char* NotesService::RemoveFromWeb(int id) {
+    return OnMainTask([this, id]() -> const char* {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return RemoveLocked(id) ? nullptr : "not_found";
     });
 }
 

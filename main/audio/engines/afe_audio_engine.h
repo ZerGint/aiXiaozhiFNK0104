@@ -67,6 +67,15 @@ private:
     int frame_samples_ = 0;
     bool is_speaking_ = false;
     std::atomic<bool> device_aec_enabled_{false};
+    // The AFE was created with AEC (it may fall back to none for lack of memory).
+    bool aec_available_ = false;
+    // Microphone ducking: the analog gain drops by kDuckDb while playback
+    // reaches the reference, so the speaker echo does not clip the ADC.
+    static constexpr float kDuckDb = 12.0f;
+    bool ducked_ = false;
+    float undecked_gain_ = 0.0f;
+    int64_t ref_active_us_ = 0;
+    void UpdateMicDucking(int32_t ref_peak);
     // Deferred AFE buffer reset, performed by ProcessingTask (see UpdateActiveState)
     std::atomic<bool> reset_pending_{false};
     // Deferred WakeNet/AEC toggles, applied by ProcessingTask (see ApplyAfeControls)

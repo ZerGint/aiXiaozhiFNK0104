@@ -20,6 +20,8 @@
 namespace {
 
 constexpr size_t kMaxSearchBytes = 128 * 1024;
+constexpr size_t kMaxDiscoverBytes = 256 * 1024;  // 50 releases came to about 95 KB
+constexpr size_t kMaxReleaseBytes = 16 * 1024;    // one release came to under 3 KB
 constexpr size_t kMaxPageBytes = 512 * 1024;
 constexpr size_t kMaxTracks = 50;
 constexpr char kUserAgent[] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -80,9 +82,135 @@ const char* Text(const cJSON* item, const char* name) {
     return cJSON_IsString(value) && value->valuestring[0] != '\0' ? value->valuestring : nullptr;
 }
 
+// The end of the JSON value that starts at `p` (an object or an array), or nullptr. Strings are stepped over, so
+// that brackets inside them do not count.
+const char* EndOfValue(const char* p, const char* end) {
+    int depth = 0;
+    for (; p < end; ++p) {
+        if (*p == '"') {
+            for (++p; p < end && *p != '"'; ++p)
+                if (*p == '\\') ++p;
+            if (p >= end) return nullptr;
+        } else if (*p == '{' || *p == '[') {
+            ++depth;
+        } else if (*p == '}' || *p == ']') {
+            if (--depth == 0) return p + 1;
+        }
+    }
+    return nullptr;
+}
+
+struct TagPair {
+    const char* audius;
+    const char* bandcamp;
+};
+
+// Each name of Audius and the tag of Bandcamp nearest to it (all of them had at least 20 releases).
+constexpr TagPair kTags[] = {
+    // moods
+    {"Peaceful", "relaxing"}, {"Easygoing", "chill"}, {"Tender", "love"}, {"Romantic", "romantic"},
+    {"Sensual", "sexy"}, {"Sentimental", "nostalgic"}, {"Yearning", "emotional"}, {"Melancholy", "sad"},
+    {"Brooding", "dark"}, {"Serious", "moody"}, {"Sophisticated", "atmospheric"}, {"Cool", "cool"},
+    {"Upbeat", "upbeat"}, {"Excited", "happy"}, {"Energizing", "energetic"}, {"Empowering", "uplifting"},
+    {"Stirring", "epic"}, {"Fiery", "intense"}, {"Defiant", "protest"}, {"Gritty", "raw"}, {"Rowdy", "party"},
+    {"Aggressive", "aggressive"},
+    // genres
+    {"Pop", "pop"}, {"Rock", "rock"}, {"Alternative", "alternative"}, {"Metal", "metal"}, {"Punk", "punk"},
+    {"Hip-Hop/Rap", "hip-hop-rap"}, {"R&B/Soul", "r-b-soul"}, {"Funk", "funk"}, {"Jazz", "jazz"}, {"Blues", "blues"},
+    {"Classical", "classical"}, {"Acoustic", "acoustic"}, {"Folk", "folk"}, {"Country", "country"},
+    {"Reggae", "reggae"}, {"Latin", "latin"}, {"World", "world"}, {"Soundtrack", "soundtrack"}, {"Ambient", "ambient"},
+    {"Lo-Fi", "lo-fi"}, {"Devotional", "devotional"}, {"Experimental", "experimental"}, {"Hyperpop", "hyperpop"},
+    {"Dancehall", "dancehall"}, {"Kids", "kids"}, {"Comedy", "comedy"}, {"Spoken Word", "spoken-word"},
+    {"Audiobooks", "audiobook"}, {"Podcasts", "podcast"}, {"Electronic", "electronic"}, {"House", "house"},
+    {"Deep House", "deep-house"}, {"Tech House", "tech-house"}, {"Techno", "techno"}, {"Trance", "trance"},
+    {"Drum & Bass", "drum-n-bass"}, {"Dubstep", "dubstep"}, {"Downtempo", "downtempo"}, {"Disco", "disco"},
+    {"Electro", "electro"}, {"Trap", "trap"}, {"Vaporwave", "vaporwave"},
+};
+
 }  // namespace
 
 namespace BandcampMusic {
+
+const char* TagFor(const std::string& audius_name) {
+    for (const auto& pair : kTags)
+        if (audius_name == pair.audius) return pair.bandcamp;
+    return "";
+}
+
+bool DiscoverTracks(const std::string& mood_tag, const std::string& genre_tag, bool random,
+                    std::vector<AudiusTrack>* tracks) {
+    tracks->clear();
+    if (mood_tag.empty() && genre_tag.empty()) return false;
+    std::string payload;
+    {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> request(cJSON_CreateObject(), &cJSON_Delete);
+        cJSON_AddNumberToObject(request.get(), "category_id", 0);
+        cJSON* tags = cJSON_AddArrayToObject(request.get(), "tag_norm_names");
+        if (!genre_tag.empty()) cJSON_AddItemToArray(tags, cJSON_CreateString(genre_tag.c_str()));
+        if (!mood_tag.empty()) cJSON_AddItemToArray(tags, cJSON_CreateString(mood_tag.c_str()));
+        cJSON_AddNumberToObject(request.get(), "geoname_id", 0);
+        cJSON_AddStringToObject(request.get(), "slice", random ? "rand" : "top");
+        cJSON_AddNullToObject(request.get(), "time_facet_id");
+        cJSON_AddStringToObject(request.get(), "cursor", "*");
+        cJSON_AddNumberToObject(request.get(), "size", static_cast<double>(kMaxTracks));
+        cJSON* types = cJSON_AddArrayToObject(request.get(), "include_result_types");
+        cJSON_AddItemToArray(types, cJSON_CreateString("a"));
+        cJSON_AddItemToArray(types, cJSON_CreateString("s"));
+        char* printed = cJSON_PrintUnformatted(request.get());
+        if (printed == nullptr) return false;
+        payload = printed;
+        cJSON_free(printed);
+    }
+    Body body;
+    body.reserve(128 * 1024);
+    if (!Request("https://bandcamp.com/api/discover/1/discover_web", payload, kMaxDiscoverBytes, &body)) return false;
+
+    // The answer is read one release at a time: a tree of the whole answer would take thousands of small blocks.
+    const char* text = body.data();
+    const char* end = text + body.size();
+    static constexpr char kResults[] = "\"results\":[";
+    const void* found = memmem(text, body.size(), kResults, sizeof(kResults) - 1);
+    if (found == nullptr) return false;
+    const char* p = static_cast<const char*>(found) + sizeof(kResults) - 1;
+    std::vector<std::string> seen;
+    while (p < end && tracks->size() < kMaxTracks) {
+        while (p < end && (*p == ',' || *p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+        if (p >= end || *p != '{') break;  // the end of the array
+        const char* item_end = EndOfValue(p, end);
+        if (item_end == nullptr) break;
+        const size_t size = static_cast<size_t>(item_end - p);
+        const char* item_start = p;
+        p = item_end;
+        if (size > kMaxReleaseBytes) continue;
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> item(cJSON_ParseWithLength(item_start, size), &cJSON_Delete);
+        const cJSON* player = cJSON_GetObjectItem(item.get(), "playerData");
+        if (player == nullptr) continue;
+        const char* url = Text(player, "url");
+        const char* name = Text(player, "title");
+        if (url == nullptr || name == nullptr || !IsTrackPage(url)) continue;
+        if (cJSON_IsTrue(cJSON_GetObjectItem(player, "isStreamingDisabled"))) continue;
+        if (std::find(seen.begin(), seen.end(), url) != seen.end()) continue;
+        seen.emplace_back(url);
+        const char* artist = Text(player, "artistName");
+        if (artist == nullptr) artist = Text(item.get(), "bandName");
+        AudiusTrack track;
+        track.id = url;
+        track.title = name;
+        track.artist = artist ? artist : "";
+        const cJSON* art = cJSON_GetObjectItem(player, "artId");
+        if (cJSON_IsNumber(art) && art->valuedouble > 0)
+            track.cover_url = "https://f4.bcbits.com/img/a" + std::to_string(static_cast<uint64_t>(art->valuedouble)) +
+                              "_7.jpg";
+        const cJSON* duration = cJSON_GetObjectItem(player, "duration");
+        if (cJSON_IsNumber(duration) && duration->valuedouble > 0)
+            track.duration_s = static_cast<uint32_t>(duration->valuedouble);
+        track.position = static_cast<int>(tracks->size());
+        tracks->push_back(std::move(track));
+    }
+    ESP_LOGI(TAG, "BANDCAMP_DISCOVER tags=%s,%s slice=%s tracks=%u", genre_tag.c_str(), mood_tag.c_str(),
+             random ? "rand" : "top", static_cast<unsigned>(tracks->size()));
+    return !tracks->empty();
+}
 
 bool SearchTracks(const std::string& words, std::vector<AudiusTrack>* tracks) {
     tracks->clear();

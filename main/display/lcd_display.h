@@ -352,6 +352,8 @@ protected:
     lv_obj_t* media_play_button_ = nullptr;
     lv_obj_t* media_prev_button_ = nullptr;
     lv_obj_t* media_next_button_ = nullptr;
+    bool sd_lists_shown_ = false;
+    lv_obj_t* sd_list_row_[3] = {};  // "<" / the chosen list (all tracks or a playlist) / ">"
     lv_obj_t* radio_tab_buttons_[3] = {};   // All / My / Favorites (the favorites of both lists together)
     int radio_tab_ = 0;
     int radio_visible_tab_ = -1;

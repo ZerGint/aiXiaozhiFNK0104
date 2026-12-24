@@ -66,7 +66,10 @@ Contributions to the files of section 2 are accepted under the same licence.
 - `main/boards/freenove-fnk0104s/home_assistant_settings_server.cc`
 - `main/boards/freenove-fnk0104s/home_assistant_settings_server.h`
 - `main/boards/freenove-fnk0104s/max98357a_stereo_wiring.svg`
+- `main/boards/freenove-fnk0104s/music_portal.html`
 - `main/boards/freenove-fnk0104s/pcm5102a_wiring.svg`
+- `main/boards/freenove-fnk0104s/web_files.cc`
+- `main/boards/freenove-fnk0104s/web_files.h`
 - `main/custom_ota_policy.cc`
 - `main/custom_ota_policy.h`
 - `main/display/anime_face.cc`

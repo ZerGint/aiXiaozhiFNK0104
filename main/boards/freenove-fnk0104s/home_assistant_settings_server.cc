@@ -14,6 +14,7 @@
 
 #include "home_assistant.h"
 #include "media/manual_radio.h"
+#include "web_files.h"
 #include "weather/weather_service.h"
 
 namespace {
@@ -32,14 +33,14 @@ constexpr char kPortalHtml[] = R"HTML(<!doctype html>
 :root{color-scheme:dark;font-family:system-ui,sans-serif;background:#111827;color:#f3f4f6}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:grid;place-items:start center;padding:1rem}
-main{width:min(100%,40rem);background:#1f2937;border:1px solid #374151;border-radius:1rem;padding:1.25rem;box-shadow:0 1rem 3rem #0004}
+main{width:min(100%,46rem);background:#1f2937;border:1px solid #374151;border-radius:1rem;padding:1.25rem;box-shadow:0 1rem 3rem #0004}
 header{display:flex;align-items:center;justify-content:space-between;gap:1rem}
 h1{font-size:1.35rem;margin:0}
 .lang{display:flex;gap:.3rem}
 .lang button,.tabs button{border:1px solid #4b5563;background:#111827;color:#d1d5db;border-radius:.5rem;padding:.35rem .7rem;font:inherit;cursor:pointer;margin:0}
 .lang button.on,.tabs button.on{background:#2563eb;border-color:#2563eb;color:#fff}
-.tabs{display:flex;gap:.4rem;margin:1.1rem 0 .4rem;border-bottom:1px solid #374151;padding-bottom:.7rem}
-.tabs button{padding:.5rem 1rem}
+.tabs{display:flex;flex-wrap:wrap;gap:.4rem;margin:1.1rem 0 .4rem;border-bottom:1px solid #374151;padding-bottom:.7rem}
+.tabs button{padding:.5rem .6rem;white-space:nowrap}
 section{display:none}section.on{display:block}
 p{color:#9ca3af;margin:.5rem 0 1rem;font-size:.92rem}
 label{display:block;margin:.9rem 0 .35rem;font-size:.9rem;color:#d1d5db}
@@ -57,7 +58,7 @@ li span{display:block;color:#9ca3af;font-size:.8rem;overflow:hidden;text-overflo
 small{display:block;color:#9ca3af;margin-top:1rem}
 </style></head><body><main>
 <header><h1>FNK0104</h1><div class="lang"><button id="l-ru" type="button">RU</button><button id="l-en" type="button">EN</button></div></header>
-<nav class="tabs"><button id="t-ha" type="button" data-i="tab_ha"></button><button id="t-radio" type="button" data-i="tab_radio"></button><button id="t-weather" type="button" data-i="tab_weather"></button></nav>
+<nav class="tabs"><button id="t-ha" type="button" data-i="tab_ha"></button><button id="t-radio" type="button" data-i="tab_radio"></button><button id="t-weather" type="button" data-i="tab_weather"></button><button id="t-files" type="button" data-i="tab_files"></button><button id="t-lists" type="button" data-i="tab_lists"></button><button id="t-texts" type="button" data-i="tab_texts"></button><button id="t-notes" type="button" data-i="tab_notes"></button></nav>
 
 <section id="p-ha">
 <p data-i="ha_desc"></p>
@@ -88,7 +89,7 @@ small{display:block;color:#9ca3af;margin-top:1rem}
 </main>
 <script>
 const L={
-ru:{tab_ha:'Home Assistant',tab_radio:'Радио',tab_weather:'Погода',
+ru:{tab_ha:'Home Assistant',tab_radio:'Радио',tab_weather:'Погода',tab_files:'Файлы',tab_lists:'Плейлисты',tab_texts:'Тексты',tab_notes:'Заметки',
 w_desc:'Подойдёт бесплатный ключ тарифа «API для Умного дома»: yandex.ru/pogoda/b2b/smarthome. Новый ключ начинает работать примерно через 5 минут. После сохранения выберите «Яндекс» на плате: Настройки → Сеть → Погода.',w_key:'Ключ API Яндекс Погоды',w_del:'Удалить ключ',w_note:'Запрос к Яндексу уходит не чаще раза в час: это до 24 в сутки, а бесплатно доступно 30. Бесплатный тариф даёт прогноз только на сегодня и завтра, без влажности, давления и облачности: плата показывает лишь то, что прислал Яндекс. Если он не отвечает, вся погода временно берётся из Open-Meteo или MET Norway. Ключ не показывается и не возвращается этой страницей.',
 w_yes:'Ключ задан.',w_no:'Ключ не задан.',w_sel:' Источник «Яндекс» выбран.',w_unsel:' Источник «Яндекс» на плате не выбран.',w_ok:' Последний запрос успешен.',w_403:' Яндекс отклонил ключ: он неверный, истёк или ещё не включился (HTTP 403). Новый ключ сохраните ещё раз через 5 минут.',w_429:' Исчерпан лимит запросов Яндекса (HTTP 429).',w_net:' Нет связи с сервером Яндекса.',w_bad:' Неожиданный ответ Яндекса.',w_http:' Ошибка Яндекса, HTTP ',w_saved:'Ключ сохранён.',w_gone:'Ключ удалён.',w_fail:'Не удалось сохранить ключ. Проверьте, что в нём нет пробелов и лишних символов.',
 save:'Сохранить',del:'Удалить',
@@ -97,7 +98,7 @@ ha_note:'Токен не показывается и не возвращаетс
 radio_desc:'Название и адрес потока (MP3, AAC или HLS .m3u8). Станции хранятся на карте памяти и показываются в списке радио на вкладке «Мои».',radio_name:'Название',radio_url:'Адрес потока',radio_note:'До 100 станций. Адрес должен начинаться с http:// или https://.',
 r_none:'Станций пока нет.',r_saved:'Станция сохранена.',r_gone:'Станция удалена.',r_fail:'Не получилось: ',r_sd:'Нужна карта памяти.',
 e:{'The name is empty':'Название пустое','The name is too long':'Слишком длинное название','The text has control characters':'В тексте есть служебные символы','The address must start with http:// or https://':'Адрес должен начинаться с http:// или https://','The address is too long':'Слишком длинный адрес','The list is full':'Список заполнен','This address is already in the list':'Такой адрес уже есть в списке','The station is not in the list':'Станции нет в списке','Could not read the station file':'Не удалось прочитать файл станций','Could not write the station file':'Не удалось записать файл станций','The station file is damaged':'Файл станций повреждён'}},
-en:{tab_ha:'Home Assistant',tab_radio:'Radio',tab_weather:'Weather',
+en:{tab_ha:'Home Assistant',tab_radio:'Radio',tab_weather:'Weather',tab_files:'Files',tab_lists:'Playlists',tab_texts:'Texts',tab_notes:'Notes',
 w_desc:'The free key of the smart home tariff is enough: yandex.ru/pogoda/b2b/smarthome. A new key starts working in about 5 minutes. After saving, choose Yandex on the board: Settings → Network → Weather.',w_key:'Yandex Weather API key',w_del:'Delete the key',w_note:'Yandex is asked at most once an hour: up to 24 requests a day, and 30 are free. The free tariff has the forecast for today and tomorrow only, without humidity, pressure and cloud cover: the board shows just what Yandex sent. When Yandex does not answer, all the weather comes from Open-Meteo or MET Norway for the time being. The key is never displayed or returned by this page.',
 w_yes:'The key is set.',w_no:'No key is set.',w_sel:' Yandex is the chosen source.',w_unsel:' Yandex is not chosen on the board.',w_ok:' The last request succeeded.',w_403:' Yandex rejected the key: it is wrong, has expired or is not active yet (HTTP 403). Save a new key again in 5 minutes.',w_429:' The Yandex request limit is used up (HTTP 429).',w_net:' No connection to the Yandex server.',w_bad:' Unexpected answer from Yandex.',w_http:' Yandex error, HTTP ',w_saved:'Key saved.',w_gone:'Key deleted.',w_fail:'Could not save the key. Check that it has no spaces or extra characters.',
 save:'Save',del:'Delete',
@@ -148,7 +149,7 @@ $('w-key').value='';status('w-status',T(key?'w_saved':'w_gone'),true);setTimeout
 $('w-form').onsubmit=e=>{e.preventDefault();const k=$('w-key').value.trim();if(k)sendKey(k)};$('w-del').onclick=()=>sendKey('');
 /* start */
 $('l-ru').onclick=()=>setLang('ru');$('l-en').onclick=()=>setLang('en');
-$('t-ha').onclick=()=>setTab('ha');$('t-radio').onclick=()=>setTab('radio');$('t-weather').onclick=()=>setTab('weather');
+$('t-ha').onclick=()=>setTab('ha');$('t-radio').onclick=()=>setTab('radio');$('t-weather').onclick=()=>setTab('weather');$('t-files').onclick=()=>{location.href='/music#files'};$('t-lists').onclick=()=>{location.href='/music#lists'};$('t-texts').onclick=()=>{location.href='/music#texts'};$('t-notes').onclick=()=>{location.href='/music#notes'};
 apply();loadHa();
 setTab((location.hash==='#radio'||location.pathname==='/radio')?'radio':location.hash==='#weather'?'weather':'ha');
 </script></body></html>)HTML";
@@ -318,7 +319,9 @@ void HomeAssistantSettingsServer::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.task_priority = 2;
     config.max_open_sockets = 4;
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = 10 + fnk_web_files::kHandlers;
+    // File uploads and folder listings go through FATFS in the handlers.
+    config.stack_size = 6144;
     config.lru_purge_enable = true;
 
     httpd_handle_t handle = nullptr;
@@ -348,6 +351,7 @@ void HomeAssistantSettingsServer::Start() {
             break;
         }
     }
+    if (!registration_failed && !fnk_web_files::Register(handle)) registration_failed = true;
 
     bool should_stop = registration_failed || !WifiManager::GetInstance().IsConnected();
     {

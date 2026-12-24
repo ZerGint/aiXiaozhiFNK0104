@@ -96,6 +96,7 @@ if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
     # FNK0104B shares the FNK0104S Home Assistant web portal and uses a
     # smaller Cyrillic UI face for its 320x240 panel.
     list(APPEND SOURCES "boards/freenove-fnk0104s/home_assistant_settings_server.cc")
+    list(APPEND SOURCES "boards/freenove-fnk0104s/web_files.cc")
     list(APPEND SOURCES "fonts/font_noto_sans_radio_12_4.c")
     # Same external I2S amplifier driver as FNK0104S (identical audio wiring;
     # the amplifier is chosen in Settings > Sound).
@@ -414,6 +415,8 @@ idf_component_register(SRCS ${SOURCES}
                     )
 
 if(CONFIG_BOARD_TYPE_FREENOVE_FNK0104S OR CONFIG_BOARD_TYPE_FREENOVE_FNK0104B)
+    # The music page of the web portal (files and playlists), served from flash.
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/boards/freenove-fnk0104s/music_portal.html" TEXT)
     target_sources(${COMPONENT_LIB} PRIVATE "display/anime_face.cc")
     target_add_binary_data(${COMPONENT_LIB} "${PROJECT_DIR}/anime_face_assets/base_240.png" BINARY RENAME_TO anime_base_240_png)
     target_add_binary_data(${COMPONENT_LIB} "${PROJECT_DIR}/anime_face_assets/eyes/eye_white_left.png" BINARY RENAME_TO anime_eye_white_left_png)

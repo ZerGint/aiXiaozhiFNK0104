@@ -172,7 +172,8 @@ void AudiusMusic::SaveLocked() {
 AudiusMusic::Snapshot AudiusMusic::GetSnapshot() {
     std::lock_guard<std::mutex> lock(mutex_);
     return {tracks_, mood_, genre_, loading_, failed_, revision_, unavailable_,
-            source_ == Source::Bandcamp && words_.empty() && tracks_.empty() && !loading_};
+            source_ == Source::Bandcamp && words_.empty() && mood_.empty() && genre_.empty() && tracks_.empty() &&
+                !loading_};
 }
 
 uint32_t AudiusMusic::Revision() {
@@ -183,7 +184,8 @@ uint32_t AudiusMusic::Revision() {
 void AudiusMusic::EnsureLoaded() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (loaded_ || loading_) return;
-    if (source_ == Source::Bandcamp && words_.empty()) return;  // nothing was asked for yet
+    if (source_ == Source::Bandcamp && words_.empty() && mood_.empty() && genre_.empty())
+        return;  // nothing was asked for yet
     Job job;
     job.question = {words_, mood_, genre_, saved_offset_};
     SubmitLocked(std::move(job));
@@ -198,6 +200,17 @@ void AudiusMusic::SetFilter(const std::string& mood, const std::string& genre) {
     order_.clear();
     order_pos_ = -1;
     offset_ = 0;
+    if (source_ == Source::Bandcamp && mood.empty() && genre.empty()) {  // no "any music" there: back to the hint
+        pending_.reset();
+        ++serial_;  // an answer on its way is not shown
+        loaded_ = false;
+        loading_ = false;
+        failed_ = false;
+        saved_offset_ = 0;
+        ++revision_;
+        SaveLocked();
+        return;
+    }
     Job job;
     job.question = {"", mood, genre};
     SubmitLocked(std::move(job));
@@ -208,10 +221,15 @@ void AudiusMusic::Refresh() {
     Job job;
     job.question = {words_, mood_, genre_, offset_};  // a failed or a missing list: ask the same again
     if (source_ == Source::Bandcamp) {
-        if (words_.empty()) return;
-        // One answer of up to 50 tracks: the button turns to the following 10 (after the last, the first).
+        if (words_.empty() && mood_.empty() && genre_.empty()) return;
+        // One answer of up to 50 tracks: the button turns to the following 10. After the last: the first again for
+        // words, another random choice for a mood or a genre.
         if (loaded_ && !failed_) job.question.offset = next_offset_;
         else job.question.fresh = true;
+        if (loaded_ && !failed_ && words_.empty() && next_offset_ >= static_cast<int>(answer_.size())) {
+            job.question.offset = 0;
+            job.question.fresh = true;
+        }
     } else if (loaded_ && !failed_) {
         job.question.random_page = true;
         job.question.skip_played = true;
@@ -311,23 +329,31 @@ bool AudiusMusic::Fetch(const Question& question, int offset, std::vector<Audius
     return ParseAudiusTracks(body.data(), body.size(), offset, tracks, raw_count);
 }
 
-// Bandcamp: the whole answer is asked for once per words (or when `fresh`); a page is cut from it. A place past the end
-// gives an empty page, as an Audius answer does.
+// Bandcamp: the whole answer is asked for once per words or per mood and genre (or when `fresh`); a page is cut from
+// it. A place past the end gives an empty page, as an Audius answer does. A mood or a genre asked for again (`fresh`)
+// gets a random choice of the site, the first time its best selling releases.
 bool AudiusMusic::FetchBandcamp(const Question& question, int offset, std::vector<AudiusTrack>* tracks,
                                 int* raw_count) {
     tracks->clear();
     *raw_count = 0;
-    if (question.words.empty()) return false;
+    const bool by_tags = question.words.empty();
+    if (by_tags && question.mood.empty() && question.genre.empty()) return false;
+    // What the kept answer answers: the words, or the mood and the genre (no words begin with this character).
+    const std::string key = by_tags ? "\x01" + question.mood + "\x01" + question.genre : question.words;
     bool kept = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        kept = !question.fresh && answer_words_ == question.words && !answer_.empty();
+        kept = !question.fresh && answer_words_ == key && !answer_.empty();
     }
     if (!kept) {
         std::vector<AudiusTrack> answer;
-        if (!BandcampMusic::SearchTracks(question.words, &answer)) return false;
+        const bool found = by_tags ? BandcampMusic::DiscoverTracks(BandcampMusic::TagFor(question.mood),
+                                                                   BandcampMusic::TagFor(question.genre),
+                                                                   question.fresh, &answer)
+                                   : BandcampMusic::SearchTracks(question.words, &answer);
+        if (!found) return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        answer_words_ = question.words;
+        answer_words_ = key;
         answer_ = std::move(answer);
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -419,7 +445,8 @@ bool AudiusMusic::Search(const std::string& words, const std::string& mood, cons
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // The same mood and genre as before: go on from the place reached, so that the same words do not play the same songs.
-        if (words.empty() && mood == mood_ && genre == genre_ && words_.empty()) {
+        // (Bandcamp asks the site for another random choice instead.)
+        if (source_ == Source::Audius && words.empty() && mood == mood_ && genre == genre_ && words_.empty()) {
             question.offset = saved_offset_;
             question.skip_played = true;
         }

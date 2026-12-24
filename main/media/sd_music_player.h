@@ -69,8 +69,21 @@ public:
         return instance;
     }
 
+    // Every track of /sdcard/music and the folders in it, and the playlists
+    // (.m3u) of /sdcard/music/playlists.
     void ScanPlaylist();
     void ScanGeneratedPlaylist();
+    // Lists of the SD tab: "" is every track, otherwise the name of a playlist.
+    bool HasPlaylists() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !lists_.empty();
+    }
+    std::string GetListName() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return list_name_;
+    }
+    // All tracks -> each playlist -> all tracks again (-1: backwards).
+    void StepList(int direction);
     void EnsurePlaylist(PlaylistSource source);
     void MarkPlaylistDirty(PlaylistSource source);
     // The browsed playlist without copying it: its size, one track (empty
@@ -173,10 +186,19 @@ private:
     static void TaskFunction(void* param);
     void ScanDirectory(const char* directory, PlaylistSource source, bool include_lossless);
     void ActivatePlaylistLocked(const TrackList& tracks, PlaylistSource source);
+    struct NamedList {
+        std::string name;
+        TrackList tracks;
+    };
+    // The tracks of the chosen list (every track when none is chosen).
+    const TrackList& SelectedTracksLocked() const;
 
     TrackList playlist_;
     TrackList normal_playlist_cache_;
     TrackList generated_playlist_cache_;
+    std::vector<NamedList> lists_;
+    std::string list_name_;
+    bool list_name_loaded_ = false;
     PlaylistSource playlist_source_ = PlaylistSource::Normal;
     bool normal_playlist_loaded_ = false;
     bool generated_playlist_loaded_ = false;

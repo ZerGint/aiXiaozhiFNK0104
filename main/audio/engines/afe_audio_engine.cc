@@ -1,7 +1,10 @@
 #include "afe_audio_engine.h"
 #include "wake_words/wake_model_choice.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -138,16 +141,24 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     char* vad_model_name = models_ == nullptr
         ? nullptr
         : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
+    // With a playback reference: the speech-recognition AFE and its linear
+    // AEC. The VoIP AEC with NLP cut the wake word together with the music.
+    const bool with_reference = codec_->input_reference();
     afe_config_t* afe_config = afe_config_init(
-        input_format.c_str(), models_, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
+        input_format.c_str(), models_, with_reference ? AFE_TYPE_SR : AFE_TYPE_VC,
+        AFE_MODE_HIGH_PERF);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         return false;
     }
 
-    afe_config->aec_init = codec_->input_reference();
-    afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
-    afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    afe_config->aec_init = with_reference;
+    if (with_reference) {
+        afe_config->aec_mode = AEC_MODE_SR_HIGH_PERF;
+    } else {
+        afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
+        afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    }
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
@@ -176,6 +187,18 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
     }
+    if (afe_data_ == nullptr && afe_config->aec_init) {
+        // Not enough memory for the AEC: keep the wake word without it.
+        ESP_LOGE(TAG, "AEC_FALLBACK AFE with AEC failed (internal free=%u largest=%u), retrying without AEC",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        afe_config->aec_init = false;
+        afe_iface_ = esp_afe_handle_from_config(afe_config);
+        if (afe_iface_ != nullptr) {
+            afe_data_ = afe_iface_->create_from_config(afe_config);
+        }
+    }
+    aec_available_ = afe_config->aec_init && afe_data_ != nullptr;
     afe_config_free(afe_config);
 
     if (afe_iface_ == nullptr || afe_data_ == nullptr) {
@@ -188,10 +211,14 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
     if (wake_detector_ == WakeDetector::kWakeNet) {
         afe_iface_->disable_wakenet(afe_data_);
     }
-    if (codec_->input_reference()) {
+    if (aec_available_) {
         afe_iface_->disable_aec(afe_data_);
     }
     afe_iface_->print_pipeline(afe_data_);
+    ESP_LOGI(TAG, "AFE init format=%s type=%s aec=%s internal free=%u largest=%u", input_format.c_str(),
+             with_reference ? "SR" : "VC", aec_available_ ? "SR_HIGH_PERF" : "off",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 
     BaseType_t task_created = xTaskCreate([](void* arg) {
         auto* engine = static_cast<AfeAudioEngine*>(arg);
@@ -227,6 +254,13 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
         return;
+    }
+    if (codec_->input_channels() == 2) {
+        int32_t ref = 0;
+        for (size_t i = 1; i < data.size(); i += 2) {
+            ref = std::max<int32_t>(ref, std::abs(static_cast<int32_t>(data[i])));
+        }
+        UpdateMicDucking(ref);
     }
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
@@ -347,7 +381,7 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->disable_wakenet(afe_data_);
         }
     }
-    if (codec_->input_reference()) {
+    if (aec_available_) {
         const bool enable_aec = (bits & kWakeWordEnabled) ||
             (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
         if (enable_aec) {
@@ -404,6 +438,23 @@ void AfeAudioEngine::ProcessingTask() {
         if (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)) {
             HandleVoiceResult(result);
         }
+    }
+}
+
+void AfeAudioEngine::UpdateMicDucking(int32_t ref_peak) {
+    const int64_t now = esp_timer_get_time();
+    if (ref_peak > 100) {  // about -50 dBFS
+        ref_active_us_ = now;
+        if (!ducked_) {
+            undecked_gain_ = codec_->input_gain();
+            codec_->SetInputGain(undecked_gain_ - kDuckDb);
+            ducked_ = true;
+            ESP_LOGI(TAG, "MIC_DUCK on gain=%.0f", undecked_gain_ - kDuckDb);
+        }
+    } else if (ducked_ && now - ref_active_us_ > 1500000) {
+        codec_->SetInputGain(undecked_gain_);
+        ducked_ = false;
+        ESP_LOGI(TAG, "MIC_DUCK off gain=%.0f", undecked_gain_);
     }
 }
 

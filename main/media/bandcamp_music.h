@@ -24,6 +24,15 @@ namespace BandcampMusic {
 // Blocks on the network (one HTTPS request).
 bool SearchTracks(const std::string& words, std::vector<AudiusTrack>* tracks);
 
+// The featured track of each release that has the tags (the mood and/or genre; empty: not asked), up to 50, the way
+// the Discover page of the site picks them: the best selling, or a random choice when `random`. Blocks on the network
+// (one HTTPS request).
+bool DiscoverTracks(const std::string& mood_tag, const std::string& genre_tag, bool random,
+                    std::vector<AudiusTrack>* tracks);
+
+// The Bandcamp tag of a mood or a genre of Audius (AudiusMusic::Moods(), Genres()); empty: none.
+const char* TagFor(const std::string& audius_name);
+
 // The address of a track page.
 bool IsTrackPage(const std::string& url);
 

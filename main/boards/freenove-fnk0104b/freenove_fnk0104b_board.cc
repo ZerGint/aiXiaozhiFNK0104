@@ -340,6 +340,8 @@ public:
                                                  AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT,
                                                  AUDIO_I2S_GPIO_DIN, AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR,
                                                  true, true);
+                // Echo cancellation: the wake word is heard over music.
+                internal.EnablePlaybackReference();
                 es8311 = &internal;
             }
             // Measured on FNK0104S: speech at 1.5 m arrived near -60 dBFS with

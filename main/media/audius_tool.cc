@@ -130,14 +130,26 @@ std::string PlayFromAudius(const std::string& song, const std::string& artist, c
     const bool bandcamp_on = AudiusMusic::SourceEnabled(AudiusMusic::Source::Bandcamp);
     auto& audius = AudiusMusic::GetInstance();
     std::vector<AudiusTrack> tracks;
-    if (asked.empty()) {  // a queue by mood and genre: Audius only
-        if (!audius_on)
-            return Failed("Audius is switched off in the sound settings of the device, so music by genre or mood is not "
-                          "available: tell the user.");
-        if (!audius.Search(asked, mood, genre, &tracks) || tracks.empty())
-            return Failed("Nothing was found in Audius or it did not answer");
-        audius.PlayId(tracks.front().id);
-        return Started("audius", tracks.front().title, tracks.front().artist);
+    if (asked.empty()) {  // a queue by mood and genre: Audius first, then Bandcamp
+        if (!audius_on && !bandcamp_on)
+            return Failed("Online music (Audius and Bandcamp) is switched off in the sound settings of the device, so "
+                          "music by genre or mood is not available: tell the user.");
+        if (audius_on && audius.Search(asked, mood, genre, &tracks) && !tracks.empty()) {
+            audius.PlayId(tracks.front().id);
+            return Started("audius", tracks.front().title, tracks.front().artist);
+        }
+        if (bandcamp_on && (!mood.empty() || !genre.empty())) {  // Bandcamp has no list of "any music"
+            auto& bandcamp = AudiusMusic::Bandcamp();
+            if (bandcamp.Search(asked, mood, genre, &tracks) && !tracks.empty()) {
+                bandcamp.PlayId(tracks.front().id);
+                return Started("bandcamp", tracks.front().title, tracks.front().artist);
+            }
+            return Failed(audius_on ? "Nothing was found in Audius and on Bandcamp, or they did not answer"
+                                    : "Nothing was found on Bandcamp or it did not answer");
+        }
+        return Failed(audius_on ? "Nothing was found in Audius or it did not answer"
+                                : "Audius is switched off in the sound settings of the device and Bandcamp needs a "
+                                  "genre or a mood: tell the user.");
     }
     if (!audius_on && !bandcamp_on)
         return Failed("Online music (Audius and Bandcamp) is switched off in the sound settings of the device: tell the "

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 
 // The speaker amplifier, chosen in Settings > Sound (NVS audio/external_amp,
 // default: the built-in one). Read once at start; a change needs a restart.
@@ -125,6 +126,25 @@ private:
 
     void UpdateDiagnostics(const int16_t* input, const int16_t* output, int samples, int volume);
 #endif
+
+    // Echo cancellation with the external amplifier and the built-in
+    // microphone: the ES8311 DAC is idle, so the reference is a copy of what
+    // goes to the external port (after the volume), mixed to mono and taken
+    // down to the codec input rate. Write() fills the ring, Read() puts it
+    // into the right input slot next to the microphone.
+    const bool software_reference_;
+    static constexpr size_t kReferenceCapacity = 4800;  // 200 ms at 24 kHz
+    // Kept under kReferenceLimit: older samples are dropped so the reference
+    // never runs far behind the sound.
+    static constexpr size_t kReferenceLimit = 2400;  // 100 ms at 24 kHz
+    std::mutex reference_mutex_;
+    int16_t* reference_ = nullptr;  // PSRAM ring of kReferenceCapacity samples
+    size_t reference_read_ = 0;
+    size_t reference_count_ = 0;
+    int32_t reference_half_ = 0;  // first sample of the 48 kHz pair
+    bool reference_odd_ = false;
+    // Adds 48 kHz output samples (mono, after the gain), every `stride`-th.
+    void PushReference(const int16_t* samples, size_t count, size_t stride);
 
     bool UsesEs8311Output() const override { return !external_amp_; }
     int Read(int16_t* dest, int samples) override;

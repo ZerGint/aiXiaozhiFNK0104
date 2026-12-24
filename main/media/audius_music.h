@@ -27,7 +27,8 @@
 // session only: nothing of the catalog is written to the card or to the flash.
 //
 // A second object of the same kind is the Bandcamp list (Bandcamp()): the tracks of the last artist or song asked for by
-// voice (no moods and genres), up to 50 answers in pages of 10; the words and the place are kept in NVS ("bandcamp").
+// voice, or of a mood and a genre (the tags of the Discover page of the site), up to 50 answers in pages of 10; the
+// question and the place are kept in NVS ("bandcamp").
 // Each source can be switched off in the sound settings: its list is not shown and the assistant does not search it.
 class AudiusMusic {
 public:

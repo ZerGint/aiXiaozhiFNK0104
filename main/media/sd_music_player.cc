@@ -10,9 +10,12 @@
 #include "storage_manager.h"
 #include "music/generated_music_storage.h"
 #include "assets/lang_config.h"
+#include "settings.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_memory_utils.h>
+#include <freertos/semphr.h>
 #include <decoder/impl/esp_mp3_dec.h>
 #include <simple_dec/esp_audio_simple_dec.h>
 #include <simple_dec/esp_audio_simple_dec_default.h>
@@ -39,6 +42,146 @@ constexpr size_t kFlacPushFrames = 1152;
 bool HasExtension(const char* name, size_t length, const char* ext) {
     const size_t ext_length = std::strlen(ext);
     return length > ext_length && strcasecmp(name + length - ext_length, ext) == 0;
+}
+
+constexpr char kMusicDir[] = "/sdcard/music";
+constexpr char kListsDir[] = "/sdcard/music/playlists";
+constexpr int kMaxLists = 32;
+constexpr int kMaxDepth = 6;
+constexpr char kListSettingsKey[] = "sd_list";
+
+// The saved playlist name. NVS reads the flash with the cache off, which a
+// task whose stack is in PSRAM must not do (an assert and a reboot): the MCP
+// worker ("play music" by voice) asks the main task and waits. False if the
+// main task did not answer in time.
+bool ReadSavedListName(std::string& name) {
+    int probe = 0;
+    if (!esp_ptr_external_ram(&probe)) {
+        name = Settings("music").GetString(kListSettingsKey);
+        return true;
+    }
+    struct State {
+        SemaphoreHandle_t done = xSemaphoreCreateBinary();
+        std::string value;
+        ~State() {
+            if (done != nullptr) vSemaphoreDelete(done);
+        }
+    };
+    auto state = std::make_shared<State>();
+    if (state->done == nullptr) return false;
+    Application::GetInstance().Schedule([state]() {
+        state->value = Settings("music").GetString(kListSettingsKey);
+        xSemaphoreGive(state->done);
+    });
+    if (xSemaphoreTake(state->done, pdMS_TO_TICKS(3000)) != pdTRUE) return false;
+    name = state->value;
+    return true;
+}
+
+bool IsTrackName(const char* name, size_t length) {
+    return HasExtension(name, length, ".mp3") || HasExtension(name, length, ".wav") ||
+           HasExtension(name, length, ".flac");
+}
+
+std::string AsciiLower(std::string_view text) {
+    std::string lower(text);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower;
+}
+
+// Every track of `root` and of the folders in it (not "playlists" at the top).
+void CollectTracks(const std::string& root, SdMusicPlayer::TrackList& tracks) {
+    std::vector<std::pair<std::string, int>> folders{{root, 0}};
+    while (!folders.empty()) {
+        auto [folder, depth] = std::move(folders.back());
+        folders.pop_back();
+        DIR* dir = opendir(folder.c_str());
+        if (dir == nullptr) continue;
+        while (const dirent* entry = readdir(dir)) {
+            const char* name = entry->d_name;
+            if (name[0] == '.' || std::strcmp(name, "System Volume Information") == 0) continue;
+            const size_t length = std::strlen(name);
+            if (entry->d_type == DT_DIR) {
+                if (depth == 0 && strcasecmp(name, "playlists") == 0) continue;
+                if (depth < kMaxDepth) folders.emplace_back(folder + "/" + name, depth + 1);
+                continue;
+            }
+            if (!IsTrackName(name, length)) continue;
+            SdMusicPlayer::TrackPath path;
+            path.reserve(folder.size() + 1 + length);
+            path.append(folder.data(), folder.size()).append("/").append(name, length);
+            tracks.push_back(std::move(path));
+        }
+        closedir(dir);
+    }
+}
+
+// The .m3u files of the playlists folder. An entry is matched to a track by
+// its path from the music folder ("../rock/a.mp3", written by the web
+// portal), then by the file name alone (lists made on a computer).
+std::vector<std::pair<std::string, SdMusicPlayer::TrackList>> ReadPlaylists(const SdMusicPlayer::TrackList& catalog) {
+    std::vector<std::pair<std::string, SdMusicPlayer::TrackList>> lists;
+    std::vector<std::string> names;
+    if (DIR* dir = opendir(kListsDir)) {
+        while (const dirent* entry = readdir(dir)) {
+            const size_t length = std::strlen(entry->d_name);
+            if (entry->d_type != DT_DIR && entry->d_name[0] != '.' && HasExtension(entry->d_name, length, ".m3u"))
+                names.emplace_back(entry->d_name, length - 4);
+        }
+        closedir(dir);
+    }
+    if (names.empty()) return lists;
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        return strcasecmp(a.c_str(), b.c_str()) < 0;
+    });
+    if (names.size() > kMaxLists) names.resize(kMaxLists);
+
+    const size_t prefix = sizeof(kMusicDir);  // "/sdcard/music/"
+    std::vector<std::string> relative, file_names;
+    relative.reserve(catalog.size());
+    file_names.reserve(catalog.size());
+    for (const auto& track : catalog) {
+        std::string lower = AsciiLower(std::string_view(track.data(), track.size()));
+        relative.push_back(lower.size() > prefix ? lower.substr(prefix) : lower);
+        const size_t slash = lower.find_last_of('/');
+        file_names.push_back(slash == std::string::npos ? lower : lower.substr(slash + 1));
+    }
+
+    std::string line(600, '\0');
+    for (const auto& name : names) {
+        FILE* file = std::fopen((std::string(kListsDir) + "/" + name + ".m3u").c_str(), "r");
+        if (file == nullptr) continue;
+        SdMusicPlayer::TrackList tracks;
+        std::vector<int> used;
+        while (std::fgets(line.data(), static_cast<int>(line.size()), file) != nullptr) {
+            std::string entry(line.c_str());
+            if (entry.compare(0, 3, "\xEF\xBB\xBF") == 0) entry.erase(0, 3);
+            while (!entry.empty() && std::isspace(static_cast<unsigned char>(entry.back()))) entry.pop_back();
+            size_t start = 0;
+            while (start < entry.size() && std::isspace(static_cast<unsigned char>(entry[start]))) ++start;
+            entry.erase(0, start);
+            if (entry.empty() || entry[0] == '#') continue;
+            std::replace(entry.begin(), entry.end(), '\\', '/');
+            while (entry.compare(0, 3, "../") == 0) entry.erase(0, 3);
+            std::string lower = AsciiLower(entry);
+            if (lower.compare(0, prefix, std::string(kMusicDir) + "/") == 0) lower.erase(0, prefix);
+            int found = -1;
+            for (size_t i = 0; i < relative.size() && found < 0; ++i)
+                if (relative[i] == lower) found = static_cast<int>(i);
+            if (found < 0) {
+                const size_t slash = lower.find_last_of('/');
+                const std::string file_name = slash == std::string::npos ? lower : lower.substr(slash + 1);
+                for (size_t i = 0; i < file_names.size() && found < 0; ++i)
+                    if (file_names[i] == file_name) found = static_cast<int>(i);
+            }
+            if (found < 0 || std::find(used.begin(), used.end(), found) != used.end()) continue;
+            used.push_back(found);
+            tracks.push_back(catalog[found]);
+        }
+        std::fclose(file);
+        if (!tracks.empty()) lists.emplace_back(name, std::move(tracks));
+    }
+    return lists;
 }
 
 // What the output path can play: up to 48 kHz, one or two channels.
@@ -80,7 +223,7 @@ bool ProbeMp3(FILE* f, Mp3Layout& out) {
     if (std::fseek(f, 0, SEEK_END) != 0) return false;
     const long file_size = std::ftell(f);
     if (file_size <= 0) return false;
-    // The player task has a 4 KB stack: the probe buffer lives in PSRAM.
+    // The player task stack is small: the probe buffer lives in PSRAM.
     constexpr size_t kProbeBytes = 2048;
     std::unique_ptr<uint8_t, decltype(&heap_caps_free)> holder(
         static_cast<uint8_t*>(heap_caps_malloc(kProbeBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &heap_caps_free);
@@ -293,7 +436,7 @@ void SdMusicPlayer::EnsurePlaylist(PlaylistSource source) {
             if (playlist_source_ != source) {
                 const auto& cache = source == PlaylistSource::Generated
                                         ? generated_playlist_cache_
-                                        : normal_playlist_cache_;
+                                        : SelectedTracksLocked();
                 ActivatePlaylistLocked(cache, source);
             }
             return;
@@ -314,31 +457,65 @@ void SdMusicPlayer::MarkPlaylistDirty(PlaylistSource source) {
 }
 
 void SdMusicPlayer::ScanPlaylist() {
-    const char* paths[] = {"/sdcard/mp3", "/sdcard/music", "/sdcard/Music", "/sdcard/MUSIC",
-                           "/sdcard"};
-    for (auto path : paths) {
-        if (strcmp(path, "/sdcard") != 0 &&
-            !StorageManager::GetInstance().EnsureDirectory(path)) {
-            continue;
-        }
-        // Only whether the directory has any entry: no list of every name.
-        bool has_entries = false;
-        if (DIR* dir = opendir(path)) {
-            while (struct dirent* entry = readdir(dir)) {
-                if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
-                    has_entries = true;
-                    break;
-                }
-            }
-            closedir(dir);
-        }
-        if (!has_entries)
-            continue;
-        ScanDirectory(path, PlaylistSource::Normal, true);
-        if (!playlist_.empty())
-            break;
+    TrackList tracks;
+    std::vector<std::pair<std::string, TrackList>> lists;
+    if (StorageManager::GetInstance().IsSdCardMounted() &&
+        StorageManager::GetInstance().EnsureDirectory(kMusicDir)) {
+        CollectTracks(kMusicDir, tracks);
+        std::sort(tracks.begin(), tracks.end());
+        lists = ReadPlaylists(tracks);
     }
-    ESP_LOGI(TAG, "ScanPlaylist complete. Total tracks found: %d", (int)playlist_.size());
+    std::string saved_name;
+    bool load_name = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        load_name = !list_name_loaded_;
+    }
+    if (load_name && !ReadSavedListName(saved_name)) {
+        load_name = false;  // the main task was busy: read it at the next scan
+        ESP_LOGW(TAG, "SD_LIST saved name not read in time");
+    }
+    ESP_LOGI(TAG, "ScanPlaylist complete: %u tracks in %s, %u playlists", static_cast<unsigned>(tracks.size()),
+             kMusicDir, static_cast<unsigned>(lists.size()));
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (load_name) {
+        list_name_ = saved_name;
+        list_name_loaded_ = true;
+    }
+    normal_playlist_cache_ = std::move(tracks);
+    lists_.clear();
+    for (auto& [name, list_tracks] : lists) lists_.push_back({name, std::move(list_tracks)});
+    normal_playlist_loaded_ = true;
+    normal_playlist_dirty_ = false;
+    ActivatePlaylistLocked(SelectedTracksLocked(), PlaylistSource::Normal);
+}
+
+const SdMusicPlayer::TrackList& SdMusicPlayer::SelectedTracksLocked() const {
+    for (const auto& list : lists_)
+        if (list.name == list_name_) return list.tracks;
+    return normal_playlist_cache_;
+}
+
+void SdMusicPlayer::StepList(int direction) {
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Position 0 is every track, then the playlists in order.
+        int at = 0;
+        for (size_t i = 0; i < lists_.size(); ++i)
+            if (lists_[i].name == list_name_) at = static_cast<int>(i) + 1;
+        const int count = static_cast<int>(lists_.size()) + 1;
+        at = ((at + (direction < 0 ? -1 : 1)) % count + count) % count;
+        list_name_ = at == 0 ? std::string() : lists_[at - 1].name;
+        list_name_loaded_ = true;
+        name = list_name_;
+        if (playlist_source_ == PlaylistSource::Normal)
+            ActivatePlaylistLocked(SelectedTracksLocked(), PlaylistSource::Normal);
+    }
+    Settings settings("music", true);
+    settings.SetString(kListSettingsKey, name);
+    ESP_LOGI(TAG, "SD_LIST selected=%s", name.empty() ? "(all)" : name.c_str());
 }
 
 void SdMusicPlayer::ScanGeneratedPlaylist() {
@@ -541,7 +718,8 @@ void SdMusicPlayer::Play(int index) {
         is_playing_ = true;
         task_start_pending_.store(true, std::memory_order_release);
         TaskHandle_t new_task_handle = nullptr;
-        BaseType_t ret = xTaskCreatePinnedToCore(TaskFunction, "SdMusicPlayer", 4096, this, 5,
+        // 8 KB: the FLAC decoder runs on this stack and needs more than MP3.
+        BaseType_t ret = xTaskCreatePinnedToCore(TaskFunction, "SdMusicPlayer", 8192, this, 5,
                                                  &new_task_handle, 1);
         if (ret != pdPASS) {
             ESP_LOGE(TAG, "xTaskCreatePinnedToCore failed with error: %d", (int)ret);
@@ -818,10 +996,13 @@ void SdMusicPlayer::PlayerLoop() {
             }
             ESP_LOGI(TAG, "esp_audio_simple_dec opened successfully for %s", filepath.c_str());
             LogMusicRuntime("AFTER_DECODER_OPEN");
-            size_t in_buf_size = 2048;
-            // A FLAC block is decoded whole or lost: size the buffer for the largest one.
-            size_t out_buf_size = std::max<size_t>(
-                16384, static_cast<size_t>(flac_layout.max_block) * flac_layout.channels * (flac_layout.bits / 8));
+            // A FLAC frame is up to ~15 KB: small reads with a tick of pause each
+            // cannot keep up with a CD-quality stream.
+            size_t in_buf_size = is_flac ? 16384 : 2048;
+            // FLAC: the decoder asks for more output room step by step (seen up to
+            // 128 KB for 4096 stereo frames) and each refusal is an audible glitch,
+            // so it gets the largest buffer from the start (PSRAM).
+            size_t out_buf_size = is_flac ? kMaxDecodedFrameBytes : 16384;
             uint8_t* in_buf_ptr =
                 (uint8_t*)heap_caps_malloc(in_buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!in_buf_ptr)
@@ -1016,7 +1197,11 @@ void SdMusicPlayer::PlayerLoop() {
                                  static_cast<unsigned>(out_buf_size));
                     }
 
-                    if (dec_res != ESP_AUDIO_ERR_OK || raw.consumed == 0) {
+                    // The FLAC decoder hands out frames it has cached without taking new
+                    // input (consumed 0): call it again until it gives nothing, or the
+                    // unread input would be dropped with the audio in it.
+                    if (dec_res != ESP_AUDIO_ERR_OK ||
+                        (raw.consumed == 0 && (!is_flac || out_frame.decoded_size == 0))) {
                         break;
                     }
                     raw.buffer += raw.consumed;

@@ -5,6 +5,7 @@
 #include "config.h"
 #include "settings.h"
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <algorithm>
@@ -124,7 +125,20 @@ FnkExternalI2sAudioCodec::FnkExternalI2sAudioCodec(void* i2c_master_handle, i2c_
       external_amp_(external_amp),
       external_mic_(external_mic),
       stereo_dac_(external_amp && stereo_dac),
-      wide_slots_(external_mic || stereo_dac_) {
+      wide_slots_(external_mic || stereo_dac_),
+      software_reference_(external_amp && !external_mic) {
+    if (software_reference_) {
+        reference_ = static_cast<int16_t*>(
+            heap_caps_calloc(kReferenceCapacity, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (reference_ != nullptr) {
+            // Microphone left, reference right; the AFE turns on the AEC.
+            input_reference_ = true;
+            input_channels_ = 2;
+            ESP_LOGI(kTag, "Playback reference on: built-in microphone + external output copy");
+        } else {
+            ESP_LOGW(kTag, "No memory for the playback reference: echo cancellation off");
+        }
+    }
     if (external_amp_) {
         duplex_ = false;
         output_sample_rate_ = EXTERNAL_I2S_OUTPUT_SAMPLE_RATE;
@@ -192,6 +206,7 @@ FnkExternalI2sAudioCodec::FnkExternalI2sAudioCodec(void* i2c_master_handle, i2c_
 }
 
 FnkExternalI2sAudioCodec::~FnkExternalI2sAudioCodec() {
+    heap_caps_free(reference_);
     if (external_rx_handle_ != nullptr) {
         i2s_channel_disable(external_rx_handle_);
         i2s_del_channel(external_rx_handle_);
@@ -210,7 +225,21 @@ void FnkExternalI2sAudioCodec::SetExternalMicGainDb(int db) {
 
 int FnkExternalI2sAudioCodec::Read(int16_t* dest, int samples) {
     if (!external_mic_) {
-        return Es8311AudioCodec::Read(dest, samples);
+        const int result = Es8311AudioCodec::Read(dest, samples);
+        if (input_reference_ && input_enabled_) {
+            // Interleaved: microphone in even slots, the reference in odd ones.
+            std::lock_guard<std::mutex> lock(reference_mutex_);
+            for (int i = 1; i < samples; i += 2) {
+                if (reference_count_ > 0) {
+                    dest[i] = reference_[reference_read_];
+                    reference_read_ = (reference_read_ + 1) % kReferenceCapacity;
+                    --reference_count_;
+                } else {
+                    dest[i] = 0;  // nothing is playing
+                }
+            }
+        }
+        return result;
     }
     if (!input_enabled_) {
         return samples;
@@ -463,6 +492,30 @@ void FnkExternalI2sAudioCodec::MarkWriteEnd() {
     dma_empty_seen_ = empty;
 }
 
+void FnkExternalI2sAudioCodec::PushReference(const int16_t* samples, size_t count, size_t stride) {
+    if (!input_reference_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t value = samples[i * stride];
+        if (!reference_odd_) {
+            reference_half_ = value;
+            reference_odd_ = true;
+            continue;
+        }
+        reference_odd_ = false;
+        // 48 -> 24 kHz: the average of the pair.
+        const int16_t sample = static_cast<int16_t>((reference_half_ + value) / 2);
+        if (reference_count_ >= kReferenceLimit) {
+            reference_read_ = (reference_read_ + 1) % kReferenceCapacity;
+            --reference_count_;
+        }
+        reference_[(reference_read_ + reference_count_) % kReferenceCapacity] = sample;
+        ++reference_count_;
+    }
+}
+
 int FnkExternalI2sAudioCodec::Write(const int16_t* data, int samples) {
     if (!external_amp_) {
         return Es8311AudioCodec::Write(data, samples);
@@ -494,6 +547,7 @@ int FnkExternalI2sAudioCodec::Write(const int16_t* data, int samples) {
 #if CONFIG_FNK_EXTERNAL_I2S_DIAGNOSTICS
         UpdateDiagnostics(data + offset, stereo.data(), frame_count, output_volume_);
 #endif
+        PushReference(stereo.data(), frame_count, 2);
 
         size_t bytes_written = 0;
         const size_t bytes_to_write = static_cast<size_t>(frame_count) * 2 * sizeof(int16_t);
@@ -539,6 +593,13 @@ int FnkExternalI2sAudioCodec::WriteWide(const int16_t* data, int frames, int cha
             const int16_t right = in[i * channels + channels - 1];
             wide[i * 2] = static_cast<int32_t>(std::clamp<int64_t>(left * gain * 2, kSlotMin, kSlotMax));
             wide[i * 2 + 1] = static_cast<int32_t>(std::clamp<int64_t>(right * gain * 2, kSlotMin, kSlotMax));
+        }
+        if (input_reference_) {
+            std::array<int16_t, kConversionFrames> mono;
+            for (int i = 0; i < frame_count; ++i) {
+                mono[i] = static_cast<int16_t>(((wide[i * 2] >> 16) + (wide[i * 2 + 1] >> 16)) / 2);
+            }
+            PushReference(mono.data(), frame_count, 1);
         }
         size_t bytes_written = 0;
         const size_t bytes_to_write = static_cast<size_t>(frame_count) * 2 * sizeof(int32_t);

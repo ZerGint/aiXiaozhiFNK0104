@@ -368,6 +368,18 @@ bool RadioBrowser::GetStationByUuid(const std::string& stationuuid,
 
 namespace {
 constexpr int kLocalCatalogMinResults = 3;
+// Track switching and resuming need nothing more from the user: let the
+// assistant finish its short answer, then close the conversation so the
+// music, muted while the voice session is open, becomes audible at once.
+// The media handoff closes a turn whose final TTS stop never arrives.
+void EndConversationForMedia() {
+    auto& app = Application::GetInstance();
+    const uint32_t epoch = app.GetVoiceSessionEpoch();
+    app.Schedule([epoch]() {
+        auto& main_app = Application::GetInstance();
+        if (main_app.GetVoiceSessionEpoch() == epoch) main_app.HandOffVoiceForMedia(true);
+    });
+}
 bool HasNameToken(const std::string& name, const std::string& query) {
     std::istringstream stream(query);
     std::string token;
@@ -853,6 +865,7 @@ void RadioBrowser::RegisterMcpTools() {
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
            MediaPlayer::GetInstance().Resume();
+           EndConversationForMedia();
            return "Media playback will resume";
         });
     McpServer::GetInstance().AddTool(
@@ -862,6 +875,7 @@ void RadioBrowser::RegisterMcpTools() {
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
            MediaPlayer::GetInstance().Next();
+           EndConversationForMedia();
            return "Next track selected";
         });
     McpServer::GetInstance().AddTool(
@@ -871,6 +885,7 @@ void RadioBrowser::RegisterMcpTools() {
         PropertyList(),
         [](const PropertyList&) -> ReturnValue {
            MediaPlayer::GetInstance().Prev();
+           EndConversationForMedia();
            return "Previous track selected";
         });
     McpServer::GetInstance().AddTool(

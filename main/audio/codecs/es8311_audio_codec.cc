@@ -74,6 +74,16 @@ void Es8311AudioCodec::SetInputDigitalBoost(float db) {
     }
 }
 
+void Es8311AudioCodec::EnablePlaybackReference() {
+    if (!codec_output_ || dev_ != nullptr) {
+        ESP_LOGW(TAG, "Playback reference needs the ES8311 output, before the device opens");
+        return;
+    }
+    input_reference_ = true;
+    input_channels_ = 2;
+    ESP_LOGI(TAG, "Playback reference on: input = microphone + DAC reference");
+}
+
 void Es8311AudioCodec::ApplyAdcVolume() {
     // 0 dB is also written: the boost can be lowered back while recording.
     uint8_t value = adc_volume_reg_;
@@ -115,7 +125,7 @@ void Es8311AudioCodec::UpdateDeviceState() {
 
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
-            .channel = 1,
+            .channel = static_cast<uint8_t>(input_channels_),
             .channel_mask = 0,
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
@@ -207,6 +217,14 @@ void Es8311AudioCodec::SetOutputVolume(int volume) {
     AudioCodec::SetOutputVolume(volume);
 }
 
+void Es8311AudioCodec::SetInputGain(float gain) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    AudioCodec::SetInputGain(gain);
+    if (dev_ != nullptr && input_enabled_) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_in_gain(dev_, input_gain_));
+    }
+}
+
 void Es8311AudioCodec::EnableInput(bool enable) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (codec_if_ == nullptr) {
@@ -239,8 +257,21 @@ int Es8311AudioCodec::Read(int16_t* dest, int samples) {
 }
 
 int Es8311AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
+    if (!output_enabled_) {
+        return samples;
+    }
+    if (input_channels_ == 1) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(dev_, (void*)data, samples * sizeof(int16_t)));
+        return samples;
+    }
+    // The port runs in stereo for the reference: the same sample in both slots.
+    for (int offset = 0; offset < samples; offset += kStereoChunkFrames) {
+        const int frames = std::min(samples - offset, kStereoChunkFrames);
+        for (int i = 0; i < frames; ++i) {
+            stereo_out_[i * 2] = stereo_out_[i * 2 + 1] = data[offset + i];
+        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(
+            esp_codec_dev_write(dev_, stereo_out_, frames * 2 * sizeof(int16_t)));
     }
     return samples;
 }

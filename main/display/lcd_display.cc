@@ -231,6 +231,23 @@ int ListHeight() {
     return s_short ? 125 : 190 + s_list_dh;  // FNK0104B in portrait: the pager is not under it
 }
 
+// "Source · FORMAT" for the player's source lines: the file's extension
+// (MP3, FLAC, WAV) or the codec a station or an online track reports.
+std::string WithFormat(const char* source, const std::string& file_or_codec, bool is_path) {
+    std::string format = file_or_codec;
+    if (is_path) {
+        const size_t dot = format.rfind('.');
+        const size_t slash = format.rfind('/');
+        format = dot == std::string::npos || (slash != std::string::npos && dot < slash) ? "" : format.substr(dot + 1);
+    }
+    for (auto& c : format) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    // Only short plain names: "MP3", "AAC+", "FLAC"; anything else stays unshown.
+    if (format.empty() || format.size() > 5 ||
+        !std::all_of(format.begin(), format.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '+'; }))
+        return source;
+    return std::string(source) + " \u00b7 " + format;
+}
+
 // One line that fits `width` panel pixels, cut at a UTF-8 character with "...".
 std::string FitLine(std::string text, const lv_font_t* font, int32_t width) {
     if (TextWidth(text, font) <= width) return text;
@@ -2771,6 +2788,28 @@ void LcdDisplay::SetupUI() {
         big(settings_language_status_);
         lv_label_set_long_mode(settings_language_status_, LV_LABEL_LONG_DOT);
         RefreshLanguageChoice();
+
+        // Restart without pulling the cable.
+        auto restart = card(settings_pages_[3], 324, 44, Lang::Strings::UI_RESTART_TITLE);
+        lv_obj_align(lv_obj_get_child(restart, 0), LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_t* restart_button = lv_btn_create(restart);
+        style_control(restart_button, 96, 32);
+        lv_obj_align(restart_button, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_set_style_bg_color(restart_button, kCardHi, 0);
+        lv_obj_t* restart_label = lv_label_create(restart_button);
+        lv_label_set_text(restart_label, Lang::Strings::UI_RESTART_BUTTON);
+        big(restart_label);
+        lv_obj_set_style_text_color(restart_label, kText, 0);
+        lv_obj_center(restart_label);
+        lv_obj_add_event_cb(restart_button, [](lv_event_t* e) {
+            auto* button = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            lv_obj_add_state(button, LV_STATE_DISABLED);
+            ESP_LOGI(TAG, "RESTART requested from settings");
+            Application::GetInstance().Schedule([]() {
+                vTaskDelay(pdMS_TO_TICKS(300));
+                Application::GetInstance().Reboot();
+            });
+        }, LV_EVENT_CLICKED, nullptr);
     }
     if (s_portrait) {
         for (int i = 0; i < 4; ++i) RestackCardsForPortrait(settings_pages_[i]);
@@ -2945,6 +2984,7 @@ void LcdDisplay::SetupUI() {
     mini_source_label_ = weather_label("", 0, 0, 118, kText);
     lv_obj_set_parent(mini_source_label_, mini);
     lv_obj_set_pos(mini_source_label_, 8, 27);
+    lv_label_set_long_mode(mini_source_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     mini_title_label_ = weather_label("", 0, 0, 118, kMuted);
     lv_obj_set_parent(mini_title_label_, mini);
     lv_obj_set_pos(mini_title_label_, 8, 49);
@@ -3114,6 +3154,8 @@ void LcdDisplay::SetupUI() {
     // Cyrillic: the station font (the default Montserrat has Latin only).
     lv_obj_set_style_text_font(media_header_label_, &font_noto_sans_radio_14_4, 0);
     lv_obj_set_style_text_align(media_header_label_, LV_TEXT_ALIGN_LEFT, 0);
+    // One line even with the format added ("Радио · AAC+"): a longer one runs sideways.
+    lv_label_set_long_mode(media_header_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     media_title_label_ = label(media_center, "No track", 104, 26, 106, kText);
     lv_obj_set_style_text_font(media_title_label_, &font_noto_sans_radio_14_4, 0);
     lv_obj_set_height(media_title_label_, 66);
@@ -3333,6 +3375,33 @@ void LcdDisplay::SetupUI() {
                 d->RefreshRadioCatalogPage();
             }, LV_EVENT_CLICKED, this);
         }
+    }
+    // The lists of the SD tab: every track or a playlist of the web portal,
+    // switched by the arrows. A row under the SD / AS / BC buttons, shown when
+    // playlists exist; the track list moves down under it.
+    {
+        const int row_w = 178 + s_list_dx;
+        for (int side : {0, 2}) {
+            sd_list_row_[side] = button(media_right, side == 0 ? "<" : ">", side == 0 ? 6 : 6 + row_w - 34, 40, 34, 30);
+            lv_obj_set_style_radius(sd_list_row_[side], 8, 0);
+            lv_obj_add_flag(sd_list_row_[side], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_event_cb(sd_list_row_[side], [](lv_event_t* e) {
+                auto* d = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
+                if (!d) return;
+                const bool back = lv_event_get_current_target(e) == d->sd_list_row_[0];
+                SdMusicPlayer::GetInstance().StepList(back ? -1 : 1);
+                d->player_page_ = 0;
+                d->RefreshRadioCatalogPage();
+            }, LV_EVENT_CLICKED, this);
+        }
+        sd_list_row_[1] = lv_label_create(media_right);
+        lv_obj_set_pos(sd_list_row_[1], 44, 46);
+        lv_obj_set_width(sd_list_row_[1], row_w - 76);
+        lv_label_set_long_mode(sd_list_row_[1], LV_LABEL_LONG_SCROLL_CIRCULAR);  // a long name runs
+        lv_obj_set_style_text_align(sd_list_row_[1], LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(sd_list_row_[1], &font_noto_sans_radio_16_4, 0);
+        lv_obj_set_style_text_color(sd_list_row_[1], kText, 0);
+        lv_obj_add_flag(sd_list_row_[1], LV_OBJ_FLAG_HIDDEN);
     }
     radio_list_panel_ = lv_obj_create(media_right);
     lv_obj_set_size(radio_list_panel_, 178 + s_list_dx, ListHeight());
@@ -3903,17 +3972,27 @@ void LcdDisplay::UpdateMiniPlayer() {
                          : kind == Kind::None ? Lang::Strings::UI_NOTHING_PLAYING
                                               : Lang::Strings::UI_MINI_PAUSED;
     const char* source = "";
+    std::string format;  // file extension or codec, shown after the source
+    bool format_is_path = false;
     std::string title;
     if (kind == Kind::Radio) {
         source = station.online_track ? Lang::Strings::UI_SOURCE_ONLINE : Lang::Strings::UI_SOURCE_RADIO;
 #if CONFIG_FNK_AUDIUS_MUSIC
-        if (station.online_track && AudiusMusic::IsAudiusTrack(station)) source = "Audius";
+        // Short names, as on the list buttons: the format must fit beside them.
+        if (station.online_track) {
+            if (const auto* list = AudiusMusic::ForTrack(station))
+                source = list->source() == AudiusMusic::Source::Bandcamp ? Lang::Strings::UI_SOURCE_BC
+                                                                          : Lang::Strings::UI_SOURCE_AS;
+        }
 #endif
+        format = station.codec;
         title = station.name;
         if (station.online_track && !station.artist.empty()) title = station.artist + " - " + title;
     } else if (kind == Kind::Sd) {
         source = Lang::Strings::UI_SOURCE_SD;
         const std::string path = sd.GetActiveTrackPath();
+        format = path;
+        format_is_path = true;
         if (path.empty()) {
             title = media.GetTitle();
         } else {
@@ -3927,7 +4006,7 @@ void LcdDisplay::UpdateMiniPlayer() {
         if (std::strcmp(lv_label_get_text(label), value) != 0) lv_label_set_text(label, value);
     };
     set_if_changed(mini_status_label_, status);
-    set_if_changed(mini_source_label_, source);
+    set_if_changed(mini_source_label_, kind == Kind::None ? source : WithFormat(source, format, format_is_path).c_str());
     set_if_changed(mini_title_label_, title.c_str());
     if (mini_buttons_[1]) {
         set_if_changed(lv_obj_get_child(mini_buttons_[1], 0),
@@ -4175,6 +4254,25 @@ void LcdDisplay::RefreshRadioCatalogPage(bool reload_radio_catalog) {
                                                      : media_browser_mode_ == MediaBrowserMode::Generated
                                                          ? Lang::Strings::UI_GENERATED_TITLE
                                                          : Lang::Strings::UI_PLAYER_TITLE);
+    {
+        // SD tab with playlists: the list switch under the source buttons.
+        bool sd_lists = media_browser_mode_ == MediaBrowserMode::Player;
+#if CONFIG_FNK_AUDIUS_MUSIC
+        sd_lists = sd_lists && !AudiusListShown();
+#endif
+        auto& sd = SdMusicPlayer::GetInstance();
+        sd_lists = sd_lists && sd.HasPlaylists();
+        sd_lists_shown_ = sd_lists;
+        for (auto* part : sd_list_row_) {
+            if (!part) continue;
+            if (sd_lists) lv_obj_remove_flag(part, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(part, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (sd_lists && sd_list_row_[1]) {
+            const std::string name = sd.GetListName();
+            lv_label_set_text(sd_list_row_[1], name.empty() ? Lang::Strings::UI_ALL_TRACKS : name.c_str());
+        }
+    }
 #if CONFIG_FNK_AUDIUS_MUSIC
     ApplyAudiusLayout();
     if (AudiusListShown()) {
@@ -4554,7 +4652,7 @@ void LcdDisplay::CreateAudiusControls() {
 }
 
 // The head of the right panel: the title, or the SD | AS | BC switch of the player (the sources switched on in the
-// settings) with the buttons of the online list under it (mood and genre: Audius only).
+// settings) with the buttons of the online list under it (mood and genre).
 void LcdDisplay::ApplyAudiusLayout() {
     if (!source_sd_button_) return;
     if (player_source_ != kPlayerSd && !ShownList().Enabled()) player_source_ = kPlayerSd;  // switched off just now
@@ -4579,16 +4677,18 @@ void LcdDisplay::ApplyAudiusLayout() {
         x += width + 4;
     }
     SetShown(audius_refresh_button_, audius);
-    const bool moods = audius && player_source_ == kPlayerAudius;
+    const bool moods = audius;  // both online lists have the mood and genre row
     for (auto* object : {audius_mood_button_, audius_genre_button_}) SetShown(object, moods);
     for (auto* object : {radio_page_label_, media_prev_page_button_, media_next_page_button_}) SetShown(object, !audius);
-    // An online list reaches the bottom, below its buttons (Bandcamp has no mood and genre row).
-    const int layout = !audius ? 0 : moods ? 1 : 2;
+    // An online list reaches the bottom, below its buttons.
+    // 3: the SD list under the row of its playlists.
+    const int layout = !audius ? (sd_lists_shown_ && player ? 3 : 0) : moods ? 1 : 2;
     if (layout != audius_layout_) {
         audius_layout_ = layout;
-        const int top = layout == 1 ? AudiusListTop() : 40;
+        const int top = layout == 1 ? AudiusListTop() : layout == 3 ? 74 : 40;
         lv_obj_set_pos(radio_list_panel_, 6, top);
-        lv_obj_set_size(radio_list_panel_, 178 + s_list_dx, audius ? 270 - top + s_list_dh : ListHeight());
+        lv_obj_set_size(radio_list_panel_, 178 + s_list_dx,
+                        audius ? 270 - top + s_list_dh : ListHeight() - (top - 40));
     }
     if (!audius) CloseAudiusPicker();
 }
@@ -4697,6 +4797,7 @@ void LcdDisplay::RefreshAudiusList() {
 
 void LcdDisplay::SelectPlayerSource(int source) {
     if (source == player_source_) return;
+    CloseAudiusPicker();  // its choice belongs to the list it was opened for
     player_source_ = source;
     if (player_source_ != kPlayerSd && !ShownList().Enabled()) player_source_ = kPlayerSd;
     Settings("audius", true).SetInt("src", player_source_);
@@ -4739,7 +4840,7 @@ void LcdDisplay::ShowMusicSourceChoice() {
 void LcdDisplay::OpenAudiusPicker(bool moods) {
     CloseAudiusPicker();
     audius_picking_mood_ = moods;
-    const auto snapshot = AudiusMusic::GetInstance().GetSnapshot();
+    const auto snapshot = ShownList().GetSnapshot();
     audius_picker_ = lv_obj_create(media_list_side_);
     lv_obj_set_pos(audius_picker_, 0, 0);
     lv_obj_set_size(audius_picker_, 188 + s_list_dx, 276 + s_list_dh);
@@ -4789,7 +4890,7 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
         lv_obj_add_event_cb(item, [](lv_event_t* e) {
             auto* display = static_cast<LcdDisplay*>(lv_event_get_user_data(e));
             const auto picked = reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_current_target_obj(e)));
-            auto& audius = AudiusMusic::GetInstance();
+            auto& audius = display->ShownList();
             const auto current = audius.GetSnapshot();
             const bool mood = display->audius_picking_mood_;
             const auto& list_of_names = mood ? AudiusMusic::Moods() : AudiusMusic::Genres();
@@ -4801,14 +4902,16 @@ void LcdDisplay::OpenAudiusPicker(bool moods) {
             display->RefreshRadioCatalogPage();
         }, LV_EVENT_CLICKED, this);
     }
-    // Whose music this is and under which terms: after the last choice.
-    auto* terms = lv_label_create(list);
-    lv_label_set_text(terms, "Audius terms:\naudius.co/legal/\napi-terms\naudius.co/legal/\nprivacy-policy");
-    lv_obj_set_style_text_font(terms, &font_noto_sans_radio_14_4, 0);
-    lv_obj_set_style_text_color(terms, kMuted, 0);
-    lv_obj_set_style_text_align(terms, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(terms, 168 + s_list_dx);
-    lv_obj_set_pos(terms, 0, (count + 1) * 38 + 6);
+    // Whose music this is and under which terms: after the last choice (Audius only).
+    if (ShownList().source() == AudiusMusic::Source::Audius) {
+        auto* terms = lv_label_create(list);
+        lv_label_set_text(terms, "Audius terms:\naudius.co/legal/\napi-terms\naudius.co/legal/\nprivacy-policy");
+        lv_obj_set_style_text_font(terms, &font_noto_sans_radio_14_4, 0);
+        lv_obj_set_style_text_color(terms, kMuted, 0);
+        lv_obj_set_style_text_align(terms, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(terms, 168 + s_list_dx);
+        lv_obj_set_pos(terms, 0, (count + 1) * 38 + 6);
+    }
     if (chosen_item) {
         lv_obj_update_layout(list);
         lv_obj_scroll_to_view(chosen_item, LV_ANIM_OFF);
@@ -7338,6 +7441,10 @@ void LcdDisplay::RestoreSystemBrightness() {
 }
 
 void LcdDisplay::RegisterDisplayActivity(const char* source) {
+    // The BOOT button calls this from its own task, and waking hides the
+    // screensaver face: LVGL objects change, so the display lock is needed
+    // (recursive: the touch path already holds it).
+    DisplayLockGuard lock(this);
     const bool dimmed_before = auto_brightness_dimmed_;
     auto backlight = Board::GetInstance().GetBacklight();
     ESP_LOGW(TAG,
@@ -7708,12 +7815,25 @@ void LcdDisplay::UpdateServiceIndicators() {
 #endif
     if (media_header_label_) {
         // Source line: a song online, a station, or a local track (SD or GEN).
-        const char* source = audius_track && AudiusMusic::IsAudiusTrack(online_station) ? "Audius"
-                             : online     ? Lang::Strings::UI_SOURCE_ONLINE
-                             : active_media_source_ == ActiveMediaSource::Radio ? Lang::Strings::UI_SOURCE_RADIO
-                                                                                : Lang::Strings::UI_MUSIC;
-        if (std::strcmp(lv_label_get_text(media_header_label_), source) != 0)
-            lv_label_set_text(media_header_label_, source);
+        // Short names, as on the list buttons (SD, AS, BC): the format must fit
+        // beside them on the 2.8" board.
+        const char* name = online ? Lang::Strings::UI_SOURCE_ONLINE
+                           : active_media_source_ == ActiveMediaSource::Radio ? Lang::Strings::UI_SOURCE_RADIO
+                                                                              : Lang::Strings::UI_SOURCE_SD;
+#if CONFIG_FNK_AUDIUS_MUSIC
+        if (track_list != nullptr)
+            name = track_list->source() == AudiusMusic::Source::Bandcamp ? Lang::Strings::UI_SOURCE_BC
+                                                                          : Lang::Strings::UI_SOURCE_AS;
+#endif
+        // With the format of what plays: the file's extension or the codec.
+        const std::string source =
+            online ? WithFormat(name, online_station.codec, false)
+            : active_media_source_ == ActiveMediaSource::Radio
+                ? WithFormat(name, InternetRadioPlayer::GetInstance().GetCurrentStation().codec, false)
+            : active_media_source_ == ActiveMediaSource::Player ? WithFormat(name, sd.GetActiveTrackPath(), true)
+                                                                : std::string(name);
+        if (std::strcmp(lv_label_get_text(media_header_label_), source.c_str()) != 0)
+            lv_label_set_text(media_header_label_, source.c_str());
     }
     // A paused online track keeps its header (the generic code hides it).
     if (online && media_header_label_) lv_obj_remove_flag(media_header_label_, LV_OBJ_FLAG_HIDDEN);

@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FNK0104 · Music</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#111827;color:#f3f4f6;--line:#374151;--muted:#9ca3af;--accent:#2563eb;--bad:#fca5a5;--good:#86efac}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:start center;padding:1rem}
+main{width:min(100%,46rem);background:#1f2937;border:1px solid var(--line);border-radius:1rem;padding:1.25rem;box-shadow:0 1rem 3rem #0004}
+header{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+h1{font-size:1.35rem;margin:0}h1 a{color:inherit;text-decoration:none}h1 a:hover{text-decoration:underline}
+button,.btn{font:inherit;cursor:pointer;border:1px solid #4b5563;background:#111827;color:#d1d5db;border-radius:.5rem;padding:.45rem .8rem;text-decoration:none;display:inline-flex;align-items:center;gap:.4rem;margin:0}
+button.go{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+.lang{display:flex;gap:.3rem}.lang button{padding:.35rem .7rem}
+.lang button.on,.tabs button.on,.chips button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.tabs{display:flex;flex-wrap:wrap;gap:.4rem;margin:1.1rem 0 .4rem;border-bottom:1px solid var(--line);padding-bottom:.7rem}
+.tabs button{padding:.5rem .6rem;white-space:nowrap}
+section{display:none}section.on{display:block}
+section.drag{outline:3px dashed var(--accent);outline-offset:4px;border-radius:.5rem}
+.sd{color:var(--muted);font-size:.9rem;margin:.6rem 0 0}
+.hint{color:var(--muted);font-size:.92rem;margin:.5rem 0 1rem}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.15rem;margin:.6rem 0}
+.crumbs button{border:0;background:none;padding:.2rem .35rem;color:#93c5fd;overflow-wrap:anywhere}
+.crumbs button:last-child{color:#f3f4f6;font-weight:600}.crumbs em{color:var(--muted);font-style:normal}
+.row{display:flex;gap:.6rem;flex-wrap:wrap;margin-top:.6rem}
+.chips{display:flex;gap:.3rem;margin:.6rem 0 0}
+ul{list-style:none;padding:0;margin:.8rem 0 0}
+li{display:flex;gap:.6rem;align-items:center;padding:.45rem 0;border-top:1px solid var(--line);min-height:3rem}
+li .main{flex:1;min-width:0;border:0;background:none;padding:0;text-align:left;display:block;color:inherit}
+li div.main{cursor:default}
+li b{display:block;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li small{display:block;color:var(--muted);font-size:.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li svg{flex:none;width:1.4rem;height:1.4rem;fill:none;stroke:var(--muted);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+li.dir>svg{stroke:#93c5fd}
+li input[type=checkbox]{flex:none;width:1.2rem;height:1.2rem;accent-color:var(--accent);margin:0}
+li label{flex:1;min-width:0;margin:0;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ico{border:0;background:none;padding:.45rem}.ico svg{display:block}.ico:disabled{opacity:.25}
+li progress{display:block;width:100%;height:.4rem;accent-color:var(--accent);margin-top:.3rem}
+input[type=search]{width:100%;margin-top:.8rem;padding:.6rem .75rem;border-radius:.55rem;border:1px solid #4b5563;background:#111827;color:#f9fafb;font:inherit}
+.status{min-height:1.3rem;margin-top:.7rem;font-size:.9rem;color:#93c5fd}.status.ok{color:var(--good)}.status.bad{color:var(--bad)}
+textarea{width:100%;min-height:5rem;padding:.7rem;border-radius:.55rem;border:1px solid #4b5563;background:#111827;color:#f9fafb;font:.95rem/1.45 ui-monospace,Consolas,monospace;resize:vertical}
+#tx-text{min-height:60vh}
+input[type=date],input[type=time]{padding:.45rem .6rem;border-radius:.5rem;border:1px solid #4b5563;background:#111827;color:#f9fafb;font:inherit}
+li.note b{white-space:normal;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style></head><body><main>
+<header><h1><a href="/">FNK0104</a></h1><div class="lang"><button id="l-ru" type="button">RU</button><button id="l-en" type="button">EN</button></div></header>
+<nav class="tabs"><button id="t-ha" type="button">Home Assistant</button><button id="t-radio" type="button" data-i="tab_radio"></button><button id="t-weather" type="button" data-i="tab_weather"></button><button id="t-files" type="button" data-i="tab_files"></button><button id="t-lists" type="button" data-i="tab_lists"></button><button id="t-texts" type="button" data-i="tab_texts"></button><button id="t-notes" type="button" data-i="tab_notes"></button></nav>
+<p class="sd" id="sd" hidden></p>
+
+<section id="p-files">
+<nav class="crumbs" id="crumbs"></nav>
+<div class="row"><button type="button" class="go" id="f-up" data-i="upload"></button><button type="button" id="f-new" data-i="new_folder"></button></div>
+<input id="f-input" type="file" multiple hidden>
+<ul id="f-queue"></ul>
+<div id="f-status" class="status" role="status"></div>
+<ul id="f-list"></ul>
+</section>
+
+<section id="p-lists">
+<div id="pl-home"><p class="hint" data-i="pl_desc"></p>
+<button type="button" class="go" id="pl-new" data-i="pl_new"></button>
+<ul id="pl-all"></ul></div>
+<div id="pl-edit" hidden>
+<div class="row" style="margin:0"><button type="button" id="pl-back" data-i="pl_back"></button><button type="button" class="go" id="pl-save" data-i="save"></button><button type="button" id="pl-drop" data-i="pl_drop"></button></div>
+<p class="hint" style="margin:.9rem 0 0"><b id="pl-name"></b> <span id="pl-count"></span></p>
+<input id="pl-find" type="search" data-p="pl_find">
+<div class="chips" id="pl-view"><button type="button" data-view="in" data-i="pl_in"></button><button type="button" data-view="dirs" data-i="pl_folders"></button></div>
+<div id="pl-crumbs" class="crumbs"></div>
+<ul id="pl-tracks"></ul></div>
+<div id="pl-status" class="status" role="status"></div>
+</section>
+
+<section id="p-texts">
+<div id="tx-home"><p class="hint" data-i="tx_desc"></p>
+<div class="row"><button type="button" class="go" id="tx-new" data-i="tx_new"></button><button type="button" id="tx-up" data-i="tx_upload"></button></div>
+<input id="tx-input" type="file" multiple hidden accept=".txt,.md,.csv,.json,.log,text/plain"></div>
+<div id="tx-edit" hidden>
+<div class="row" style="margin:0"><button type="button" id="tx-back" data-i="pl_back"></button><button type="button" class="go" id="tx-save" data-i="save"></button><button type="button" id="tx-drop" data-i="tx_drop"></button></div>
+<p class="hint" style="margin:.9rem 0 .5rem"><b id="tx-name"></b></p>
+<textarea id="tx-text" spellcheck="false"></textarea></div>
+<div id="tx-status" class="status" role="status"></div>
+<ul id="tx-list"></ul>
+</section>
+
+<section id="p-notes">
+<p class="hint" data-i="nt_desc"></p>
+<p class="hint" id="nt-now"></p>
+<button type="button" class="go" id="nt-new" data-i="nt_new"></button>
+<form id="nt-form" hidden>
+<textarea id="nt-text" maxlength="200" rows="3" data-p="nt_text"></textarea>
+<div class="chips" id="nt-kind"><button type="button" data-kind="list" data-i="nt_nowhen"></button><button type="button" data-kind="daily" data-i="nt_daily"></button><button type="button" data-kind="once" data-i="nt_once"></button></div>
+<div class="row"><input type="date" id="nt-date"><input type="time" id="nt-time"></div>
+<div class="row"><button type="submit" class="go" id="nt-save" data-i="save"></button><button type="button" id="nt-cancel" data-i="nt_cancel"></button></div>
+</form>
+<div id="nt-status" class="status" role="status"></div>
+<ul id="nt-list"></ul>
+</section>
+</main>
+<script>
+const L={
+ru:{tab_radio:'Радио',tab_weather:'Погода',tab_files:'Файлы',tab_lists:'Плейлисты',tab_texts:'Тексты',tab_notes:'Заметки',root:'Музыка',
+nt_desc:'Заметки и напоминания платы — те же, что ассистент записывает голосом. В назначенное время плата сама покажет напоминание и подаст сигнал.',nt_new:'Новая заметка',nt_text:'Текст заметки',nt_nowhen:'Без напоминания',nt_daily:'Каждый день',nt_once:'Один раз',nt_cancel:'Отмена',nt_clock:'Время на плате: {0}',nt_noclock:'Часы платы ещё не установлены: напоминание на дату пока не задать.',nt_every:'Каждый день в {0}',nt_at:'Один раз: {0}',nt_done:'выполнено',nt_empty:'Заметок пока нет.',edit:'Изменить',
+nf:{text:'Напишите текст заметки.',time:'Укажите время.',day:'Укажите дату.',past:'Это время уже прошло.',clock:'Часы платы ещё не установлены (нет интернета). Попробуйте позже.',full:'Заметок уже 30. Удалите ненужные.',store:'Не удалось сохранить в память платы.',busy:'Плата занята, попробуйте ещё раз.',not_found:'Этой заметки уже нет.'},
+tx_desc:'Файлы из папки texts на карте. Ассистент находит их и читает по просьбе, например «прочитай заметки». Из длинного файла он читает первые 256 КБ. Текст уходит на сервер ассистента: кладите сюда только то, чем можно поделиться.',tx_new:'Новый файл',tx_upload:'Загрузить',tx_empty:'Файлов пока нет. Создайте новый или загрузите готовый .txt.',tx_name_ask:'Название файла',tx_exists:'Файл с таким названием уже есть.',tx_saved:'Сохранено.',tx_big:'«{0}» больше 1 МБ, в браузере его не открыть. Скачайте его.',tx_type:'«{0}»: подходят только файлы .txt, .md, .csv, .json и .log.',tx_drop:'Удалить файл',
+upload:'Загрузить файлы',new_folder:'Новая папка',folder_name:'Название папки',empty:'Папка пуста. Загрузите сюда файлы или перетащите их в это окно.',
+free:'Свободно {0}',loading:'Загрузка списка…',ask_del:'Удалить «{0}»?',ask_over:'«{0}» уже есть. Заменить?',get:'Скачать',del:'Удалить',
+waiting:'В очереди',done:'Загружено: {0}',left_page:'Идёт загрузка файлов. Закрыть страницу?',bad_name:'«{0}»: в названии есть недопустимые знаки.',
+pl_desc:'Списки из песен папки music и папок внутри неё. На плате они переключаются стрелками над списком SD.',pl_new:'Новый плейлист',pl_name_ask:'Название плейлиста',pl_back:'Назад',pl_drop:'Удалить плейлист',pl_find:'Найти песню',pl_in:'В плейлисте',pl_folders:'Папки',pl_empty:'Плейлист пуст. Откройте «Папки» и отметьте песни.',pl_all_of:'Все песни папки {0}',pl_count:'песен: {0}',pl_saved:'Плейлист сохранён.',pl_exists:'Плейлист с таким названием уже есть.',pl_none:'В папке music пока нет песен. Загрузите их на вкладке «Файлы».',pl_leave:'Выйти без сохранения?',pl_no:'Плейлистов пока нет.',up:'Выше',down:'Ниже',save:'Сохранить',
+f:{sd_card:'Нужна карта памяти.',path:'Такое имя не подходит.',busy:'Этот файл сейчас играет. Остановите плеер.',full:'На карте не хватает места.',write:'Не удалось записать на карту.',not_found:'Файла уже нет.',not_empty:'Папка не пустая. Сначала удалите файлы в ней.',exists:'Папка с таким именем уже есть.',net:'Нет связи с платой.'}},
+en:{tab_radio:'Radio',tab_weather:'Weather',tab_files:'Files',tab_lists:'Playlists',tab_texts:'Texts',tab_notes:'Notes',root:'Music',
+nt_desc:'The notes and reminders of the board, the same the assistant writes down by voice. At the set time the board itself shows the reminder and plays a sound.',nt_new:'New note',nt_text:'Note text',nt_nowhen:'No reminder',nt_daily:'Every day',nt_once:'Once',nt_cancel:'Cancel',nt_clock:'Time on the board: {0}',nt_noclock:'The clock of the board is not set yet: a reminder for a date cannot be set now.',nt_every:'Every day at {0}',nt_at:'Once: {0}',nt_done:'done',nt_empty:'No notes yet.',edit:'Edit',
+nf:{text:'Write the text of the note.',time:'Set the time.',day:'Set the date.',past:'This time has already passed.',clock:'The clock of the board is not set yet (no internet). Try later.',full:'There are already 30 notes. Delete the ones you no longer need.',store:'Could not save to the memory of the board.',busy:'The board is busy, try again.',not_found:'This note is no longer there.'},
+tx_desc:'Files of the texts folder on the card. The assistant finds them and reads them when asked, for example “read my notes”. Of a long file it reads the first 256 KB. The text goes to the assistant’s server: put here only what may be shared.',tx_new:'New file',tx_upload:'Upload',tx_empty:'No files yet. Create one or upload a .txt file.',tx_name_ask:'File name',tx_exists:'A file with this name already exists.',tx_saved:'Saved.',tx_big:'“{0}” is larger than 1 MB and cannot be opened in the browser. Download it instead.',tx_type:'“{0}”: only .txt, .md, .csv, .json and .log files can be used.',tx_drop:'Delete file',
+upload:'Upload files',new_folder:'New folder',folder_name:'Folder name',empty:'This folder is empty. Upload files here or drag them onto this panel.',
+free:'{0} free',loading:'Reading the folder…',ask_del:'Delete “{0}”?',ask_over:'“{0}” already exists. Replace it?',get:'Download',del:'Delete',
+waiting:'Waiting',done:'Uploaded: {0}',left_page:'Files are still uploading. Close the page?',bad_name:'“{0}”: the name has characters that are not allowed.',
+pl_desc:'Lists of the songs of the music folder and the folders in it. On the board the arrows above the SD list switch between them.',pl_new:'New playlist',pl_name_ask:'Playlist name',pl_back:'Back',pl_drop:'Delete playlist',pl_find:'Find a song',pl_in:'In the playlist',pl_folders:'Folders',pl_empty:'The playlist is empty. Open Folders and tick songs.',pl_all_of:'All songs of the folder {0}',pl_count:'songs: {0}',pl_saved:'Playlist saved.',pl_exists:'A playlist with this name already exists.',pl_none:'There are no songs in the music folder yet. Upload them on the Files tab.',pl_leave:'Leave without saving?',pl_no:'No playlists yet.',up:'Up',down:'Down',save:'Save',
+f:{sd_card:'An SD card is needed.',path:'This name cannot be used.',busy:'This file is playing now. Stop the player.',full:'There is not enough space on the card.',write:'Could not write to the card.',not_found:'The file is no longer there.',not_empty:'The folder is not empty. Delete the files in it first.',exists:'A folder with this name already exists.',net:'No connection to the board.'}}};
+const I={dir:'<path d="M3 6.5h6l2 2h10v10.5H3z"/>',file:'<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',up:'<path d="M12 19V6M6 12l6-6 6 6"/>',down:'<path d="M12 5v13M6 12l6 6 6-6"/>',audio:'<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',get:'<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',del:'<path d="M5 7h14M10 4h4M7 7l1 13h8l1-13"/>',note:'<path d="M6 3h12v18H6zM9 8h6M9 12h6M9 16h4"/>',edit:'<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>'};
+const $=i=>document.getElementById(i);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
+const icon=n=>{const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.setAttribute('viewBox','0 0 24 24');s.setAttribute('aria-hidden','true');s.innerHTML=I[n];return s};
+const ROOT='/music',DIR='/music/playlists';
+let lang='en',tab='files',path=ROOT,items=null,card=null,songs=[],lists=[],open=null;
+try{lang=localStorage.getItem('lang')||''}catch(e){}
+if(lang!=='ru'&&lang!=='en')lang=(navigator.language||'').toLowerCase().startsWith('ru')?'ru':'en';
+const T=(k,a)=>L[lang][k].replace('{0}',()=>a);
+function status(id,text,kind){const e=$(id);e.textContent=text;e.className='status'+(kind?' '+kind:'')}
+function size(n){const u=lang==='ru'?['Б','КБ','МБ','ГБ']:['B','KB','MB','GB'];let i=0;while(n>=1024&&i<3){n/=1024;i++}return (i&&n<10?n.toFixed(1):Math.round(n))+' '+u[i]}
+function apply(){document.documentElement.lang=lang;
+document.querySelectorAll('[data-i]').forEach(e=>e.textContent=T(e.dataset.i));
+document.querySelectorAll('[data-p]').forEach(e=>e.placeholder=T(e.dataset.p));
+$('l-ru').className=lang==='ru'?'on':'';$('l-en').className=lang==='en'?'on':'';showCard();showFiles();showLists();showTexts();showNotes()}
+function setLang(l){lang=l;try{localStorage.setItem('lang',l)}catch(e){}apply()}
+function setTab(t){tab=t;for(const n of['files','lists','texts','notes']){$('p-'+n).className=t===n?'on':'';$('t-'+n).className=t===n?'on':''}
+try{history.replaceState(null,'','#'+t)}catch(e){}if(t==='files')loadFiles();if(t==='lists'&&!open)loadLists();if(t==='texts'&&!doc)loadTexts();if(t==='notes'&&!note)loadNotes()}
+
+/* files: only the music folder and the folders in it */
+const api=(p,sub)=>'/api/files'+(sub||'')+'?path='+encodeURIComponent(p||ROOT);
+const why=code=>L[lang].f[code]||L[lang].f.net;
+function showCard(){if(!card||!card.total)return;$('sd').hidden=false;$('sd').textContent=T('free',size(card.free))+' / '+size(card.total)}
+const kind=name=>/\.(mp3|wav|flac)$/i.test(name)?'audio':'file';
+function showFiles(){
+const c=$('crumbs');c.textContent='';const parts=path.slice(ROOT.length).split('/').filter(Boolean);
+[T('root'),...parts].forEach((n,i)=>{if(i)c.append(el('em','','/'));const b=el('button','',n);b.type='button';b.onclick=()=>open_(ROOT+parts.slice(0,i).map(p=>'/'+p).join(''));c.append(b)});
+const ul=$('f-list');ul.textContent='';if(!items)return;
+if(!items.length){ul.append(el('li','',T('empty')));return}
+items.sort((a,b)=>b.dir-a.dir||a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'}));
+for(const f of items){const full=path+'/'+f.name,li=el('li',f.dir?'dir':''),main=el(f.dir?'button':'div','main');
+li.append(icon(f.dir?'dir':kind(f.name)));main.append(el('b','',f.name));
+if(f.dir){main.type='button';main.onclick=()=>open_(full)}else main.append(el('small','',size(f.size)));
+li.append(main);
+if(!f.dir){const a=el('a','btn ico');a.href=api(full,'/get');a.download=f.name;a.title=T('get');a.setAttribute('aria-label',T('get')+' '+f.name);a.append(icon('get'));li.append(a)}
+const x=el('button','ico');x.type='button';x.title=T('del');x.setAttribute('aria-label',T('del')+' '+f.name);x.append(icon('del'));x.onclick=()=>remove(full,f.name);li.append(x);ul.append(li)}}
+function open_(p){path=p;items=null;status('f-status',T('loading'));showFiles();loadFiles()}
+async function loadFiles(){const want=path;try{const r=await fetch(api(want),{cache:'no-store'});const d=await r.json();if(want!==path)return;
+if(!d.success){if(d.error==='not_found'&&path!==ROOT){path=ROOT;return loadFiles()}items=null;showFiles();return status('f-status',why(d.error),'bad')}
+items=d.items;card=d;showCard();showFiles();if($('f-status').textContent===T('loading'))status('f-status','')}
+catch(e){status('f-status',why('net'),'bad')}}
+async function call(url,opt){try{const r=await fetch(url,opt);const d=await r.json();status('f-status',d.success?'':why(d.error),d.success?'':'bad')}catch(e){status('f-status',why('net'),'bad')}loadFiles()}
+function remove(full,name){if(confirm(T('ask_del',name)))call(api(full),{method:'DELETE'})}
+$('f-new').onclick=()=>{const n=(prompt(T('folder_name'))||'').trim();if(!n)return;if(/[\\/:*?"<>|]/.test(n)||n.endsWith('.'))return status('f-status',why('path'),'bad');call(api(path+'/'+n,'/mkdir'),{method:'POST',headers:{'Content-Type':'application/json'}})};
+
+/* upload: one file at a time, the board writes them straight to the card */
+const queue=[];let sending=false,sent=0;
+function add(files){for(const file of files){if(/[\\/:*?"<>|]/.test(file.name)||file.name.endsWith('.')){status('f-status',T('bad_name',file.name),'bad');continue}
+if(items&&items.some(f=>!f.dir&&f.name.toLowerCase()===file.name.toLowerCase())&&!confirm(T('ask_over',file.name)))continue;
+const li=el('li'),main=el('div','main'),note=el('small','',T('waiting')+' · '+size(file.size)),bar=el('progress');bar.max=1;bar.value=0;
+main.append(el('b','',file.name),note,bar);li.append(icon(kind(file.name)),main);$('f-queue').append(li);queue.push({file,to:path+'/'+file.name,li,note,bar})}send()}
+function send(){if(sending)return;const job=queue.shift();if(!job){if(sent){status('f-status',T('done',sent),'ok');sent=0}return}
+sending=true;status('f-status','');const x=new XMLHttpRequest();x.open('PUT',api(job.to));
+x.upload.onprogress=e=>{if(!e.lengthComputable)return;job.bar.value=e.loaded/e.total;job.note.textContent=size(e.loaded)+' / '+size(e.total)};
+const end=error=>{sending=false;if(error){job.bar.remove();job.note.textContent=error;job.note.style.color='var(--bad)';setTimeout(()=>job.li.remove(),15000)}else{job.li.remove();sent++}loadFiles();send()};
+x.onload=()=>{let d={};try{d=JSON.parse(x.responseText)}catch(e){}end(d.success?'':why(d.error))};
+x.onerror=()=>end(why('net'));x.send(job.file)}
+$('f-up').onclick=()=>$('f-input').click();
+$('f-input').onchange=e=>{add(e.target.files);e.target.value=''};
+const drop=$('p-files');
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('drag')};
+drop.ondragleave=e=>{if(!drop.contains(e.relatedTarget))drop.classList.remove('drag')};
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('drag');add(e.dataTransfer.files)};
+window.onbeforeunload=e=>{if(sending||(open&&open.changed)||(doc&&doc.changed)){e.preventDefault();return e.returnValue=T('left_page')}};
+
+/* playlists: .m3u files in music/playlists, the entries are "../song.mp3" */
+async function ls(p){const d=await(await fetch(api(p),{cache:'no-store'})).json();if(d.success)return d.items;if(d.error==='not_found')return[];throw d.error}
+async function readList(name){const r=await fetch(api(DIR+'/'+name+'.m3u','/get'),{cache:'no-store'});if(!r.ok)return[];
+return(await r.text()).replace(/^\uFEFF/,'').split('\n').map(l=>l.trim()).filter(l=>l&&l[0]!=='#').map(l=>l.replace(/\\/g,'/').replace(/^\.\.\//,''))
+.map(n=>{const low=n.toLowerCase(),file=low.split('/').pop();return songs.find(s=>s.toLowerCase()===low)||songs.find(s=>s.toLowerCase().split('/').pop()===file)}).filter((s,i,a)=>s&&a.indexOf(s)===i)}
+const byName=(a,b)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
+async function walk(sub,depth){const all=(await ls(ROOT+(sub&&'/'+sub))).filter(f=>f.name[0]!=='.'),at=n=>(sub&&sub+'/')+n;
+songs.push(...all.filter(f=>!f.dir&&/\.(mp3|wav|flac)$/i.test(f.name)).map(f=>at(f.name)).sort(byName));
+if(depth<6)for(const d of all.filter(f=>f.dir&&!(sub===''&&f.name.toLowerCase()==='playlists')).map(f=>f.name).sort(byName))await walk(at(d),depth+1)}
+async function loadLists(){try{
+songs=[];await walk('',0);
+const names=(await ls(DIR)).filter(f=>!f.dir&&/\.m3u$/i.test(f.name)).map(f=>f.name.slice(0,-4)).sort((a,b)=>a.localeCompare(b));
+lists=[];for(const name of names)lists.push({name,tracks:await readList(name)});status('pl-status','');showLists()}
+catch(e){status('pl-status',why(typeof e==='string'?e:'net'),'bad')}}
+function showLists(){$('pl-home').hidden=!!open;$('pl-edit').hidden=!open;if(open)return showEditor();
+const ul=$('pl-all');ul.textContent='';if(!lists.length){ul.append(el('li','',T('pl_no')));return}
+for(const l of lists){const li=el('li','dir'),b=el('button','main');b.type='button';b.append(el('b','',l.name),el('small','',T('pl_count',l.tracks.length)));b.onclick=()=>edit(l.name,l.tracks);li.append(icon('audio'),b);ul.append(li)}}
+function edit(name,tracks){open={name,chosen:[...tracks],changed:false,view:tracks.length?'in':'dirs',dir:''};$('pl-find').value='';status('pl-status',songs.length?'':T('pl_none'));showLists()}
+/* two views: the songs of the list in the order of playing, or the folders; a search looks into all of them */
+const folderName=d=>d.split('/').pop();
+const plain=song=>song.split('/').pop().replace(/\.(mp3|wav|flac)$/i,'');
+function showEditor(){const{name,chosen,view,dir}=open;$('pl-name').textContent=name;$('pl-count').textContent=T('pl_count',chosen.length);
+const ul=$('pl-tracks');ul.textContent='';const change=()=>{open.changed=true;status('pl-status','');showEditor()};
+const q=$('pl-find').value.trim().toLowerCase(),browse=!q&&view==='dirs';
+for(const b of $('pl-view').children)b.classList.toggle('on',!q&&b.dataset.view===view);
+const c=$('pl-crumbs');c.hidden=!browse;c.textContent='';
+if(browse){const parts=dir?dir.split('/'):[];[T('root'),...parts].forEach((n,i)=>{if(i)c.append(el('em','','/'));const b=el('button','',n);b.type='button';b.onclick=()=>{open.dir=parts.slice(0,i).join('/');showEditor()};c.append(b)})}
+const row=(song,sub)=>{const li=el('li'),box=el('input'),label=el('label','',plain(song)),at=chosen.indexOf(song);if(sub)label.append(el('small','',sub));
+box.type='checkbox';box.checked=at>=0;box.id='pl-'+songs.indexOf(song);label.htmlFor=box.id;
+box.onchange=()=>{if(box.checked)chosen.push(song);else chosen.splice(at,1);change()};li.append(box,label);ul.append(li);return li};
+const where=song=>{const cut=song.lastIndexOf('/');return cut<0?'':song.slice(0,cut)};
+if(q){for(const song of songs.filter(s=>plain(s).toLowerCase().includes(q)||s.toLowerCase().includes(q)))row(song,where(song))}
+else if(!browse){chosen.forEach((song,at)=>{const li=row(song,where(song));for(const[way,step]of[['up',-1],['down',1]]){const b=el('button','ico');b.type='button';b.title=T(way);b.setAttribute('aria-label',T(way)+' '+plain(song));b.append(icon(way));b.disabled=at+step<0||at+step>=chosen.length;
+b.onclick=()=>{[chosen[at],chosen[at+step]]=[chosen[at+step],chosen[at]];change()};li.append(b)}});
+if(!chosen.length)ul.append(el('li','',T('pl_empty')))}
+else{const base=dir&&dir+'/',inside=songs.filter(s=>s.startsWith(base));
+for(const sub of[...new Set(inside.map(s=>s.slice(base.length).split('/')).filter(p=>p.length>1).map(p=>p[0]))].sort(byName)){
+const p=base+sub,all=songs.filter(s=>s.startsWith(p+'/')),n=all.filter(s=>chosen.includes(s)).length;
+const li=el('li','dir'),box=el('input'),b=el('button','main');box.type='checkbox';box.checked=n===all.length;box.indeterminate=n>0&&n<all.length;box.setAttribute('aria-label',T('pl_all_of',folderName(p)));
+box.onchange=()=>{if(box.checked)chosen.push(...all.filter(s=>!chosen.includes(s)));else for(const s of all){const i=chosen.indexOf(s);if(i>=0)chosen.splice(i,1)}change()};
+b.type='button';b.append(el('b','',folderName(p)),el('small','',T('pl_count',all.length)));b.onclick=()=>{open.dir=p;showEditor()};li.append(box,icon('dir'),b);ul.append(li)}
+for(const song of inside.filter(s=>!s.slice(base.length).includes('/')))row(song)}}
+async function save(name,tracks){for(const p of[ROOT,DIR])await fetch(api(p,'/mkdir'),{method:'POST',headers:{'Content-Type':'application/json'}});
+const d=await(await fetch(api(DIR+'/'+name+'.m3u'),{method:'PUT',body:'#EXTM3U\n'+tracks.map(t=>'../'+t+'\n').join('')})).json();if(!d.success)throw d.error}
+$('pl-save').onclick=async()=>{$('pl-save').disabled=true;try{await save(open.name,open.chosen);open.changed=false;status('pl-status',T('pl_saved'),'ok')}catch(e){status('pl-status',why(typeof e==='string'?e:'net'),'bad')}$('pl-save').disabled=false};
+$('pl-find').oninput=()=>showEditor();
+for(const b of $('pl-view').children)b.onclick=()=>{open.view=b.dataset.view;$('pl-find').value='';showEditor()};
+$('pl-back').onclick=()=>{if(open.changed&&!confirm(T('pl_leave')))return;open=null;showLists();loadLists()};
+$('pl-drop').onclick=async()=>{if(!confirm(T('ask_del',open.name)))return;try{const d=await(await fetch(api(DIR+'/'+open.name+'.m3u'),{method:'DELETE'})).json();if(!d.success&&d.error!=='not_found')throw d.error;open=null;showLists();loadLists()}catch(e){status('pl-status',why(typeof e==='string'?e:'net'),'bad')}};
+$('pl-new').onclick=async()=>{const n=(prompt(T('pl_name_ask'))||'').trim();if(!n)return;if(/[\\/:*?"<>|]/.test(n)||n.startsWith('.')||n.endsWith('.'))return status('pl-status',why('path'),'bad');
+if(lists.some(l=>l.name.toLowerCase()===n.toLowerCase()))return status('pl-status',T('pl_exists'),'bad');
+try{await save(n,[]);edit(n,[])}catch(e){status('pl-status',why(typeof e==='string'?e:'net'),'bad')}};
+
+/* texts: the files of the texts folder, the assistant finds and reads them */
+const TX='/texts',TXT=/\.(txt|md|csv|json|log)$/i,TMAX=1024*1024;
+let texts=null,doc=null;
+const txFail=e=>status('tx-status',why(typeof e==='string'?e:'net'),'bad');
+const txFolder=()=>fetch(api(TX,'/mkdir'),{method:'POST',headers:{'Content-Type':'application/json'}}).catch(()=>{});
+function showTexts(){$('tx-home').hidden=!!doc;$('tx-edit').hidden=!doc;$('tx-list').hidden=!!doc;if(doc){$('tx-name').textContent=doc.name;return}
+const ul=$('tx-list');ul.textContent='';if(!texts)return;
+if(!texts.length){ul.append(el('li','',T('tx_empty')));return}
+for(const f of texts){const full=TX+'/'+f.name,li=el('li'),b=el('button','main');b.type='button';b.append(el('b','',f.name),el('small','',size(f.size)));b.onclick=()=>openText(f);li.append(icon('file'),b);
+const a=el('a','btn ico');a.href=api(full,'/get');a.download=f.name;a.title=T('get');a.setAttribute('aria-label',T('get')+' '+f.name);a.append(icon('get'));
+const x=el('button','ico');x.type='button';x.title=T('del');x.setAttribute('aria-label',T('del')+' '+f.name);x.append(icon('del'));
+x.onclick=async()=>{if(!confirm(T('ask_del',f.name)))return;try{const d=await(await fetch(api(full),{method:'DELETE'})).json();if(!d.success)throw d.error;status('tx-status','')}catch(e){txFail(e)}loadTexts()};
+li.append(a,x);ul.append(li)}}
+async function loadTexts(){try{const d=await(await fetch(api(TX),{cache:'no-store'})).json();if(!d.success){texts=null;showTexts();throw d.error}
+card=d;showCard();texts=d.items.filter(f=>!f.dir&&TXT.test(f.name)).sort((a,b)=>byName(a.name,b.name));showTexts()}catch(e){txFail(e)}}
+/* old files may be in Windows-1251; the board reads both, the page saves UTF-8 */
+async function openText(f){if(f.size>TMAX)return status('tx-status',T('tx_big',f.name),'bad');status('tx-status',T('loading'));
+try{const r=await fetch(api(TX+'/'+f.name,'/get'),{cache:'no-store'});if(!r.ok)throw 'not_found';const raw=await r.arrayBuffer();let text;
+try{text=new TextDecoder('utf-8',{fatal:true}).decode(raw)}catch(e){text=new TextDecoder('windows-1251').decode(raw)}
+doc={name:f.name,changed:false};$('tx-text').value=text;status('tx-status','');showTexts();$('tx-text').focus()}catch(e){txFail(e)}}
+async function saveText(){const b=$('tx-save');b.disabled=true;try{await txFolder();
+const d=await(await fetch(api(TX+'/'+doc.name),{method:'PUT',body:$('tx-text').value})).json();if(!d.success)throw d.error;doc.changed=false;status('tx-status',T('tx_saved'),'ok')}catch(e){txFail(e)}b.disabled=false}
+function closeText(){doc=null;status('tx-status','');showTexts();loadTexts()}
+$('tx-save').onclick=saveText;
+$('tx-text').oninput=()=>{if(doc)doc.changed=true};
+$('tx-text').onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.code==='KeyS'){e.preventDefault();saveText()}};
+$('tx-back').onclick=()=>{if(doc.changed&&!confirm(T('pl_leave')))return;closeText()};
+$('tx-drop').onclick=async()=>{if(!confirm(T('ask_del',doc.name)))return;try{const d=await(await fetch(api(TX+'/'+doc.name),{method:'DELETE'})).json();if(!d.success&&d.error!=='not_found')throw d.error;closeText()}catch(e){txFail(e)}};
+$('tx-new').onclick=()=>{let n=(prompt(T('tx_name_ask'))||'').trim();if(!n)return;if(!TXT.test(n))n+='.txt';
+if(/[\\/:*?"<>|]/.test(n)||n.startsWith('.'))return status('tx-status',why('path'),'bad');
+if(texts&&texts.some(f=>f.name.toLowerCase()===n.toLowerCase()))return status('tx-status',T('tx_exists'),'bad');
+doc={name:n,changed:true};$('tx-text').value='';status('tx-status','');showTexts();$('tx-text').focus()};
+$('tx-up').onclick=()=>$('tx-input').click();
+$('tx-input').onchange=async e=>{const files=[...e.target.files];e.target.value='';await txFolder();let n=0;
+for(const file of files){if(!TXT.test(file.name)||/[\\/:*?"<>|]/.test(file.name)){status('tx-status',T('tx_type',file.name),'bad');continue}
+if(texts&&texts.some(f=>f.name.toLowerCase()===file.name.toLowerCase())&&!confirm(T('ask_over',file.name)))continue;
+try{const d=await(await fetch(api(TX+'/'+file.name),{method:'PUT',body:file})).json();if(!d.success)throw d.error;n++}catch(err){txFail(err)}}
+if(n)status('tx-status',T('done',n),'ok');loadTexts()};
+
+/* notes: kept in the memory of the board, the same the assistant writes down by voice */
+let notes=null,note=null,clock='';
+const whyN=code=>L[lang].nf[code]||why(code);
+const ntFail=e=>status('nt-status',whyN(typeof e==='string'?e:'net'),'bad');
+const day=d=>lang==='ru'?d.split('-').reverse().join('.'):d;
+const ntWhen=n=>n.kind==='daily'?T('nt_every',n.time):n.kind==='once'?T('nt_at',day(n.date)+' '+n.time)+(n.done?' · '+T('nt_done'):''):T('nt_nowhen');
+function ntKind(k){note.kind=k;for(const b of $('nt-kind').children)b.classList.toggle('on',b.dataset.kind===k);$('nt-time').hidden=k==='list';$('nt-date').hidden=k!=='once'}
+function showNotes(){$('nt-form').hidden=!note;$('nt-new').hidden=!!note;$('nt-list').hidden=!!note;
+$('nt-now').textContent=notes?(clock?T('nt_clock',day(clock.slice(0,10))+' '+clock.slice(11)):T('nt_noclock')):'';
+const ul=$('nt-list');ul.textContent='';if(!notes)return;
+if(!notes.length){ul.append(el('li','',T('nt_empty')));return}
+for(const n of notes){const li=el('li','note'),main=el('div','main');main.append(el('b','',n.text),el('small','',ntWhen(n)));li.append(icon('note'),main);
+const e=el('button','ico');e.type='button';e.title=T('edit');e.setAttribute('aria-label',T('edit')+' '+n.text);e.append(icon('edit'));e.onclick=()=>ntOpen(n);
+const x=el('button','ico');x.type='button';x.title=T('del');x.setAttribute('aria-label',T('del')+' '+n.text);x.append(icon('del'));
+x.onclick=async()=>{if(!confirm(T('ask_del',n.text.length>40?n.text.slice(0,40)+'…':n.text)))return;
+try{const d=await(await fetch('/api/notes?id='+n.id,{method:'DELETE'})).json();if(!d.success&&d.error!=='not_found')throw d.error;status('nt-status','')}catch(err){ntFail(err)}loadNotes()};
+li.append(e,x);ul.append(li)}}
+async function loadNotes(){try{const d=await(await fetch('/api/notes',{cache:'no-store'})).json();if(!d.success)throw d.error;notes=d.notes;clock=d.now;showNotes()}catch(e){ntFail(e)}}
+function ntOpen(n){note={id:n?n.id:0,kind:'list'};$('nt-text').value=n?n.text:'';$('nt-time').value=n?n.time:'';
+$('nt-date').value=n&&n.date?n.date:clock.slice(0,10);ntKind(n?n.kind:'list');status('nt-status','');showNotes();$('nt-text').focus()}
+$('nt-new').onclick=()=>ntOpen(null);
+for(const b of $('nt-kind').children)b.onclick=()=>ntKind(b.dataset.kind);
+$('nt-cancel').onclick=()=>{note=null;status('nt-status','');showNotes()};
+$('nt-form').onsubmit=async e=>{e.preventDefault();const k=note.kind,body={id:note.id,text:$('nt-text').value.trim(),time:k==='list'?'':$('nt-time').value,day:k==='once'?$('nt-date').value:''};
+if(!body.text)return ntFail('text');if(k!=='list'&&!body.time)return ntFail('time');if(k==='once'&&!body.day)return ntFail('day');
+const b=$('nt-save');b.disabled=true;try{const d=await(await fetch('/api/notes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();if(!d.success)throw d.error;
+note=null;status('nt-status',T('tx_saved'),'ok');await loadNotes()}catch(err){ntFail(err)}b.disabled=false};
+
+/* start */
+$('l-ru').onclick=()=>setLang('ru');$('l-en').onclick=()=>setLang('en');
+for(const t of['ha','radio','weather'])$('t-'+t).onclick=()=>{location.href='/#'+t};$('t-files').onclick=()=>setTab('files');$('t-lists').onclick=()=>setTab('lists');$('t-texts').onclick=()=>setTab('texts');$('t-notes').onclick=()=>setTab('notes');
+apply();setTab(['lists','texts','notes'].includes(location.hash.slice(1))?location.hash.slice(1):'files');
+</script></body></html>

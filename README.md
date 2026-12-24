@@ -19,9 +19,10 @@ repository if you want to read the code, change it or build the firmware yoursel
 - Colour themes, a touch interface with Home, Radio, Music, Weather and Settings pages.
 - Internet radio, music from the SD card (MP3, FLAC and more), [Audius](https://audius.co/) and [Bandcamp](https://bandcamp.com/) streaming (free tracks of independent artists; streaming only, nothing is stored).
 - Text files from the SD card read aloud with a bookmark, notes, reminders and timers.
+- Web portal on the local network: radio stations, Home Assistant, the music folder of the SD card with playlists, text files and notes.
 - Weather ([Open-Meteo](https://open-meteo.com/) / [MET Norway](https://api.met.no/)), Home Assistant control.
 - Neon-eyes and anime avatars, spectrum analyser, screensavers (including a flip clock).
-- Built-in or external I2S output (MAX98357A amplifier, mono or stereo, or a PCM5102A DAC) and built-in or external I2S microphone (INMP441), chosen in Settings > Sound.
+- Built-in or external I2S output (MAX98357A amplifier, mono or stereo, or a PCM5102A DAC) and built-in or external I2S microphone (INMP441), chosen in Settings > Sound. Echo cancellation keeps the wake word working over music, with either output.
 - Optional: songs generated on your PC through the [Music Bridge](tools/music_bridge/README.md) (a separate Windows program, GPL-3.0-or-later).
 - Updates over Wi-Fi from the project page (`main/custom_ota_policy.cc`).
 

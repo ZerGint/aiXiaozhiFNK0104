@@ -62,6 +62,13 @@ public:
     // Local seconds with the user's correction, 0 while the clock is not set.
     static int64_t LocalNow();
 
+    // The web portal (its own task): the change is made on the main task and
+    // waited for. id 0 adds a note, another id replaces that note (its id stays).
+    // Returns nullptr, or a code for the page: text, time, day, past, clock,
+    // full, not_found, store, busy.
+    const char* SaveFromWeb(int id, const notes_core::Request& request);
+    const char* RemoveFromWeb(int id);
+
 private:
     struct Shown {
         int id;
